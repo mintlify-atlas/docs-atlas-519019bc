@@ -1,0 +1,481 @@
+---
+title: "estd container types: vector, array, list, map, slice"
+description: "API reference for estd static containers: vector, array, forward_list, object_pool, ordered_map, and slice. Sizes fixed at compile time, no heap."
+---
+
+The `estd` container library provides six concrete container types designed for embedded targets where capacity must be known at compile time and heap allocation is forbidden. Every container follows the same base-class / declare-class convention: the base class is parameterized only on element type and is used in function signatures; the concrete `estd::declare::*` class adds the capacity template parameter and owns the backing storage.
+
+---
+
+## estd::vector\<T\>
+
+**Headers:** `estd/vector.h`
+
+A dynamically sized sequence with a fixed upper capacity. The base class `estd::vector<T>` expresses "a vector of T of some capacity" and is suitable for function parameters. `estd::declare::vector<T, N>` owns the storage for up to `N` elements inline.
+
+```cpp
+template<class T>
+class estd::vector;               // base — use in function signatures
+
+template<class T, std::size_t N>
+class estd::declare::vector;      // owns N elements of T
+```
+
+### Key differences from std::vector
+
+| Feature | std::vector | estd::declare::vector |
+|---------|------------|----------------------|
+| Storage | Heap-allocated, resizable | Stack/member, fixed at compile time |
+| Capacity exceeded | Reallocates | Asserts |
+| Exceptions | Throws `std::out_of_range` | Asserts via `estd_assert` |
+| Copy constructor (base) | Available | Deleted on `estd::vector<T>` base; available on declare class |
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Element type |
+| `N` | Maximum number of elements (declare class only) |
+
+### Member types
+
+`value_type`, `reference`, `const_reference`, `pointer`, `const_pointer`, `size_type`, `difference_type`, `iterator`, `const_iterator`, `reverse_iterator`, `const_reverse_iterator`
+
+### Capacity
+
+| Method | Description |
+|--------|-------------|
+| `size_type size() const` | Current number of elements |
+| `size_type max_size() const` | Maximum number of elements (equals N) |
+| `bool empty() const` | True if `size() == 0` |
+| `bool full() const` | True if `size() == max_size()` |
+
+### Element access
+
+| Method | Description |
+|--------|-------------|
+| `reference at(size_type n)` | Checked access; asserts if `n >= size()` |
+| `reference operator[](size_type n)` | Unchecked access |
+| `reference front()` | First element; asserts if empty |
+| `reference back()` | Last element; asserts if empty |
+| `pointer data()` | Raw pointer to underlying storage |
+
+### Modifiers
+
+| Method | Description |
+|--------|-------------|
+| `void push_back(const_reference value)` | Appends a copy; asserts if full |
+| `reference push_back()` | Default-constructs at end; asserts if full |
+| `constructor<T> emplace_back()` | Returns placement-new helper for end position |
+| `constructor<T> emplace(const_iterator position)` | Returns placement-new helper at position |
+| `void pop_back()` | Removes and destroys last element |
+| `iterator insert(const_iterator pos, const_reference value)` | Inserts before pos |
+| `iterator erase(const_iterator position)` | Removes element at position |
+| `iterator erase(const_iterator first, const_iterator last)` | Removes range |
+| `void clear()` | Destroys all elements, sets size to 0 |
+| `void resize(size_type n)` | Grows or shrinks; asserts if `n > max_size()` |
+| `void assign(size_type n, const_reference value)` | Fills with n copies of value |
+
+### Usage example
+
+```cpp
+#include "estd/vector.h"
+
+// Declare a vector of up to 8 uint32_t values.
+estd::declare::vector<uint32_t, 8> buf;
+
+// Append values.
+buf.push_back(10U);
+buf.push_back(20U);
+
+// Iterate.
+for (uint32_t v : buf)
+{
+    // process v
+}
+
+// Pass to a function that accepts any capacity.
+void process(estd::vector<uint32_t>& v)
+{
+    if (!v.full())
+    {
+        v.push_back(30U);
+    }
+}
+process(buf);
+```
+
+### Emplace example for types without default constructors
+
+```cpp
+struct Packet
+{
+    Packet(uint8_t id, uint16_t len) : id(id), len(len) {}
+    uint8_t  id;
+    uint16_t len;
+};
+
+estd::declare::vector<Packet, 4> packets;
+
+// emplace_back() returns a constructor<Packet>; call .construct() with args.
+packets.emplace_back().construct(0x01U, 256U);
+```
+
+---
+
+## estd::array\<T, N\>
+
+**Header:** `estd/array.h`
+
+A fixed-size sequence container that holds exactly `N` elements. Unlike `estd::vector`, the size is constant and cannot change. The layout is identical to a C array of `T[N]`, making it safe for direct memory-mapped use.
+
+```cpp
+template<class T, size_t N>
+class estd::array;
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Element type |
+| `N` | Number of elements (fixed) |
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `reference at(size_type n)` | Bounds-checked access; asserts if `n >= N` |
+| `reference operator[](size_type n)` | Unchecked access |
+| `reference front()` | First element |
+| `reference back()` | Last element |
+| `pointer data()` | Raw pointer to first element |
+| `constexpr size_type size() const` | Always returns N |
+| `bool empty() const` | True only when N == 0 |
+| `void fill(const_reference value)` | Sets all elements to value |
+| `void swap(array& other)` | Swaps element-by-element |
+| `iterator begin() / end()` | Range iterators |
+
+### Usage example
+
+```cpp
+#include "estd/array.h"
+
+estd::array<uint8_t, 4> header;
+header.fill(0U);
+header[0] = 0xAAU;
+header[1] = 0xBBU;
+
+// Pass to a function accepting a slice for read-only view.
+// estd::slice<uint8_t> view(header);
+```
+
+---
+
+## estd::forward_list\<T\>
+
+**Header:** `estd/forward_list.h`
+
+An intrusive singly linked list. Elements must inherit from `estd::forward_list_node<T>`. Because the `next` pointer lives inside each element, there is no separate node allocation and the list itself has constant size regardless of how many elements it contains. Each element can belong to only one list of a given type at a time.
+
+```cpp
+template<class T>
+class estd::forward_list;         // T must inherit forward_list_node<T>
+
+template<class T>
+class estd::forward_list_node;    // CRTP base; inherit to make a type listable
+```
+
+### Making a type listable
+
+```cpp
+struct Task : estd::forward_list_node<Task>
+{
+    uint8_t priority;
+};
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Element type; must inherit from `forward_list_node<T>` |
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `void push_front(forward_list_node<T>& value)` | Prepends node; no-op if already in a list |
+| `reference front()` | First element; asserts if empty |
+| `void pop_front()` | Removes first element without destroying it |
+| `bool empty() const` | True if list has no elements |
+| `std::size_t size() const` | O(n) count of elements |
+| `void clear()` | Marks all nodes as unused |
+| `void remove(forward_list_node<T>& node)` | Removes specific node if present |
+| `void remove_if(Predicate pred)` | Removes all elements for which pred returns true |
+| `iterator insert_after(iterator pos, forward_list_node<T>& value)` | Inserts after pos |
+| `iterator erase_after(iterator pos)` | Erases the element after pos |
+| `void splice_after(iterator pos, forward_list& other)` | Moves all of other after pos |
+| `void sort()` | Stable sort in O(N log N); requires `operator<` on T |
+| `void merge(forward_list& other)` | Merges two sorted lists |
+| `iterator begin() / end()` | Forward-only range iterators |
+| `iterator before_begin()` | Iterator before the first element; for use with insert_after |
+
+### Usage example
+
+```cpp
+#include "estd/forward_list.h"
+
+struct Job : estd::forward_list_node<Job>
+{
+    uint8_t id;
+    explicit Job(uint8_t i) : id(i) {}
+};
+
+Job a(1), b(2), c(3);
+
+estd::forward_list<Job> queue;
+queue.push_front(c);
+queue.push_front(b);
+queue.push_front(a);  // queue: a -> b -> c
+
+for (Job const& j : queue)
+{
+    // process j.id
+}
+
+queue.remove(b);      // queue: a -> c
+```
+
+<Warning>
+Because `forward_list` is intrusive, inserting a node that is already in a list is silently ignored. Always call `is_in_use(node)` to check before inserting if the node's list membership is uncertain.
+</Warning>
+
+---
+
+## estd::object_pool\<T\>
+
+**Header:** `estd/object_pool.h`
+
+A fixed-capacity pool allocator that manages a set of `T` objects. Callers `acquire()` an object from the pool (decrementing the available count) and `release()` it back when done (incrementing the count and calling the destructor). The pool tracks which slots are in use with a compact bitfield.
+
+```cpp
+template<class T>
+class estd::object_pool;              // base class for function signatures
+
+template<class T, std::size_t N>
+class estd::declare::object_pool;     // owns N slots
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Element type |
+| `N` | Pool capacity (declare class only) |
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `bool empty() const` | True if no objects are available to acquire |
+| `bool full() const` | True if no objects have been acquired (all slots free) |
+| `size_type size() const` | Number of slots available for acquisition |
+| `size_type max_size() const` | Total number of slots (equals N) |
+| `bool contains(const_reference object) const` | True if object's address belongs to this pool |
+| `reference acquire()` | Default-constructs and returns an object; asserts if empty |
+| `constructor<T> allocate()` | Returns placement-new helper; asserts if empty |
+| `void release(const_reference object)` | Destructs object and returns slot to pool |
+| `void clear()` | Releases all acquired objects |
+| `iterator begin() / end()` | Iterates over currently acquired objects |
+
+### Usage example
+
+```cpp
+#include "estd/object_pool.h"
+
+struct Buffer
+{
+    uint8_t data[64];
+};
+
+// Declare pool of 4 buffers.
+estd::declare::object_pool<Buffer, 4> pool;
+
+// Acquire one buffer.
+Buffer& buf = pool.acquire();
+buf.data[0] = 0xFFU;
+
+// Release it when done.
+pool.release(buf);
+```
+
+---
+
+## estd::ordered_map\<Key, T, Compare\>
+
+**Header:** `estd/ordered_map.h`
+
+A sorted associative container implemented on top of a sorted `estd::vector`. Keys are kept in ascending order using binary search for O(log n) lookup and O(n) insertion. The interface mirrors `std::map`.
+
+```cpp
+template<class Key, class T, class Compare = std::less<Key>>
+class estd::ordered_map;
+
+template<class Key, class T, std::size_t N, class Compare = std::less<Key>>
+class estd::declare::ordered_map;
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `Key` | Key type |
+| `T` | Mapped value type |
+| `N` | Maximum number of entries (declare class only) |
+| `Compare` | Binary predicate for key ordering; defaults to `std::less<Key>` |
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `bool empty() const` | True if no entries |
+| `bool full() const` | True if size equals max capacity |
+| `size_type size() const` | Number of entries |
+| `size_type max_size() const` | Maximum number of entries |
+| `void clear()` | Removes all entries |
+| `std::pair<iterator,bool> insert(const_reference value)` | Inserts `{key, value}`; returns iterator and insertion flag |
+| `std::pair<iterator,bool> emplace(key_type const& key)` | Inserts key with default-constructed value |
+| `mapped_type& operator[](key_type const& key)` | Returns reference; inserts default value if key absent |
+| `mapped_type& at(key_type const& key)` | Asserts if key not present |
+| `iterator find(key_type const& key)` | Returns `end()` if not found |
+| `size_type count(key_type const& key) const` | Returns 0 or 1 |
+| `iterator erase(const_iterator position)` | Removes entry at position |
+| `size_type erase(key_type const& key)` | Removes by key; returns count erased |
+| `iterator lower_bound(key_type const& key)` | First key not less than key |
+| `iterator upper_bound(key_type const& key)` | First key greater than key |
+| `iterator begin() / end()` | Sorted range iterators |
+
+### Usage example
+
+```cpp
+#include "estd/ordered_map.h"
+
+// Map from CAN message IDs to handler indices, capacity 16.
+estd::declare::ordered_map<uint32_t, uint8_t, 16> handlers;
+
+handlers.insert({0x100U, 0U});
+handlers.insert({0x200U, 1U});
+handlers[0x300U] = 2U;    // insert-or-assign via operator[]
+
+auto it = handlers.find(0x200U);
+if (it != handlers.end())
+{
+    uint8_t idx = it->second;  // idx == 1
+}
+
+handlers.erase(0x100U);
+```
+
+---
+
+## estd::slice\<T\>
+
+**Header:** `estd/slice.h`
+
+A non-owning view over a contiguous range of elements. Analogous to `std::span` from C++20. Two specializations exist: `slice<T, Size>` (size known at compile time, zero overhead) and `slice<T>` / `slice<T, 0>` (size stored at runtime).
+
+```cpp
+template<class T, size_t Size = 0>
+class estd::slice;
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Element type (may be `const`-qualified, e.g. `uint8_t const`) |
+| `Size` | Compile-time size; 0 means runtime-sized (default) |
+
+### Construction
+
+```cpp
+// From a C array — size deduced:
+uint8_t raw[8];
+estd::slice<uint8_t> s1(raw);          // runtime-sized, size=8
+
+// From estd::vector (has .data() and .size()):
+estd::declare::vector<uint8_t, 16> v;
+estd::slice<uint8_t> s2(v);
+
+// From pointer + length (no safety check):
+estd::slice<uint8_t> s3 = estd::slice<uint8_t>::from_pointer(ptr, len);
+
+// Compile-time sized:
+estd::slice<uint8_t, 4> s4(raw);       // asserts array is >= 4 at compile time
+```
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `size_t size() const` | Number of elements |
+| `T* data() const` | Pointer to first element |
+| `T& at(size_t idx) const` | Bounds-checked access; asserts if out of range |
+| `T& operator[](size_t idx) const` | Unchecked access |
+| `iterator begin() / end()` | Range iterators |
+| `slice offset(size_t n) const` | New slice skipping first n elements |
+| `slice subslice(size_t limit) const` | New slice limited to limit elements |
+| `slice& advance(size_t n)` | Advances this slice in-place by n elements |
+| `slice& trim(size_t limit)` | Shrinks this slice in-place to limit elements |
+| `slice<NewType> reinterpret_as<NewType>()` | Reinterprets memory as a different type |
+
+### Free functions
+
+| Function | Description |
+|----------|-------------|
+| `make_slice(data)` | Creates a runtime-sized slice from an array or container |
+| `make_static_slice(data)` | Creates a compile-time-sized slice from an array |
+| `make_str(const char*)` | Creates `slice<uint8_t const>` from a C string |
+
+### Usage example
+
+```cpp
+#include "estd/slice.h"
+
+void send(estd::slice<uint8_t const> payload)
+{
+    for (size_t i = 0; i < payload.size(); ++i)
+    {
+        transmitByte(payload[i]);
+    }
+}
+
+uint8_t frame[] = {0x01, 0x02, 0x03, 0x04};
+send(estd::make_slice(frame));
+
+// Skip the first byte and send the rest.
+estd::slice<uint8_t const> body = estd::make_slice(frame).offset(1U);
+send(body);
+```
+
+<Tabs>
+  <Tab title="estd::slice">
+    ```cpp
+    // estd::slice — embedded, non-owning, no heap
+    void process(estd::slice<uint8_t const> data)
+    {
+        // data.data(), data.size(), data[i], range-for
+    }
+    ```
+  </Tab>
+  <Tab title="std::span (C++20)">
+    ```cpp
+    // std::span — equivalent, but requires C++20
+    void process(std::span<uint8_t const> data)
+    {
+        // data.data(), data.size(), data[i], range-for
+    }
+    ```
+  </Tab>
+</Tabs>

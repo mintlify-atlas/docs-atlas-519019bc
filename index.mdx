@@ -1,97 +1,93 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Eclipse OpenBSW: Automotive Embedded Software SDK"
+description: "Eclipse OpenBSW: open-source C++ SDK for automotive embedded software on POSIX and NXP S32K148, with lifecycle, CAN, UDS, Ethernet, and storage modules."
 ---
 
-## Setting up
+Eclipse OpenBSW is a production-grade software stack designed for automotive microcontroller applications. It provides a modular collection of BSW (Basic Software) modules — lifecycle management, CAN/UDS communication, Ethernet, persistent storage, logging, and more — that you compose into your application. The reference implementation runs out-of-the-box on any POSIX system, so you can develop and test without specialized hardware.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build and run the reference application on POSIX in minutes using Docker.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="POSIX Setup" icon="terminal" href="/getting-started/posix-setup">
+    Full environment setup guide for Linux and WSL development.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="S32K148 Setup" icon="microchip" href="/getting-started/s32k148-setup">
+    Configure and flash the NXP S32K148EVB development board.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Module Reference" icon="book" href="/modules/async">
+    Explore the full BSW module API surface and estd standard library.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What Eclipse OpenBSW provides
 
-Everything you need to create world-class documentation.
+Eclipse OpenBSW gives you a complete software foundation so you focus on your application logic instead of building infrastructure from scratch.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Lifecycle Management" icon="layer-group" href="/concepts/lifecycle">
+    Bring components up and down in a controlled run-level order using `LifecycleManager`.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Async Task Contexts" icon="arrows-spin" href="/concepts/async">
+    Execute work in typed task contexts backed by FreeRTOS, with a portable interface.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="CAN Communication" icon="network-wired" href="/communication/can">
+    Send and receive CAN frames via hardware (S32K148) or SocketCAN (POSIX).
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="UDS Diagnostics" icon="stethoscope" href="/communication/uds">
+    Implement ISO 14229 UDS diagnostic services over CAN with DoCAN transport.
   </Card>
-</Columns>
+  <Card title="Ethernet & TCP/UDP" icon="ethernet" href="/communication/ethernet">
+    Basic TCP/UDP networking via lwIP on both POSIX and S32K148 platforms.
+  </Card>
+  <Card title="Persistent Storage" icon="database" href="/features/storage">
+    Read and write data blocks to EEPROM or flash memory with a unified API.
+  </Card>
+  <Card title="Structured Logging" icon="list" href="/concepts/logging">
+    Per-component diagnostic logging with configurable levels and output targets.
+  </Card>
+  <Card title="Interactive Console" icon="rectangle-terminal" href="/concepts/console-commands">
+    Development and debug console available over UART (S32K148) or terminal (POSIX).
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Getting started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Set up your build environment">
+    Pull the Docker development image — it includes CMake, the compiler toolchain, and all dependencies.
+
+    ```bash
+    DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose run --build development
+    ```
+  </Step>
+  <Step title="Build the reference application">
+    Configure and build for the POSIX platform (no hardware required):
+
+    ```bash
+    cmake --preset posix
+    cmake --build --preset posix
+    ```
+  </Step>
+  <Step title="Run the application">
+    Launch the reference application and interact with it via the console:
+
+    ```bash
+    ./build/posix/app.referenceApp.elf
+    ```
+  </Step>
+  <Step title="Explore and extend">
+    Start with `DemoSystem` to see how CAN, UDS, storage, and logging are wired together. Add your own `LifecycleComponent` to integrate custom application logic.
+  </Step>
+</Steps>
+
+## Supported platforms
+
+| Platform | Console | CAN | UDS | Ethernet | Storage |
+|---|---|---|---|---|---|
+| **POSIX** (Linux/WSL) | Terminal | SocketCAN | Via SocketCAN | Yes | Yes |
+| **S32K148EVB** | UART | Hardware CAN | Yes | Yes | EEPROM/Flash |
+
+<Note>
+  The POSIX platform is designed for development and learning — you can run the full stack without any automotive hardware.
+</Note>

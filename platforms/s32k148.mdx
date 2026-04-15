@@ -1,0 +1,299 @@
+---
+title: "S32K148EVB Hardware Platform Reference for OpenBSW"
+description: "NXP S32K148EVB in Eclipse OpenBSW: BSP modules, FlexCAN at 500 kbit/s, UART console, GPIO pin mapping, StaticBsp initialisation, and BspSystem lifecycle."
+---
+
+The NXP S32K148EVB evaluation board is the primary hardware target for Eclipse OpenBSW. It brings a full suite of automotive-grade peripherals—FlexCAN, FTM-based PWM, multi-channel ADC, UART, SPI, and 100 Mbit/s Ethernet—all managed through OpenBSW's layered Board Support Package (BSP) architecture. Understanding how BSP modules are structured and initialised on this board is essential before deploying or customising automotive software with OpenBSW.
+
+## Board overview
+
+The S32K148EVB is built around NXP's S32K148 microcontroller, an Arm Cortex-M4F device targeting automotive body and gateway applications. Key on-board peripherals used by OpenBSW include:
+
+<Columns cols={2}>
+  <Card title="FlexCAN (CAN0)" icon="network-wired">
+    Hardware CAN controller pre-configured at **500 kbit/s** with an **88% sample point**. Pins PE4 (canRx) and PE5 (canTx) are used. Supports up to 32 message buffers.
+  </Card>
+  <Card title="FTM4 PWM" icon="wave-square">
+    Flexible Timer Module 4 drives PWM outputs. The `bspFtmPwm` module provides a single 16-bit counter with configurable clock source: system clock, fixed-frequency clock, or external clock.
+  </Card>
+  <Card title="ADC channels" icon="chart-line">
+    Multi-channel 12-bit ADC managed by `bspAdc`. Named channels include `EVAL_POTI_ADC` (PC18) and `EVAL_ADC` (PC19) for analog input experimentation.
+  </Card>
+  <Card title="UART / LPUART" icon="terminal">
+    The `TERMINAL` UART instance connects to the on-board debug USB-serial bridge, giving a serial console at standard baud rates without additional hardware.
+  </Card>
+  <Card title="GPIO / digital I/O" icon="toggle-on">
+    `bspIo` provides access to all port pins (PA–PE) through a typed enum. The eval board exposes `EVAL_DI_1`, `EVAL_DO_1`, `EVAL_SW3`, and RGB LED pins (`EVAL_LED_RED`, `EVAL_LED_GREEN`, `EVAL_LED_BLUE`).
+  </Card>
+  <Card title="Ethernet (ENET + TJA1101)" icon="ethernet">
+    100 Mbit/s Ethernet via the on-chip ENET MAC and an external NXP TJA1101 automotive PHY. The PHY is managed over MDIO on pins PB4 (MDIO) and PB5 (MDC).
+  </Card>
+</Columns>
+
+## BSP module inventory
+
+The S32K148EVB BSP lives under `platforms/s32k1xx/bsp/`. Each subdirectory is a self-contained module:
+
+```
+platforms/s32k1xx/bsp/
+├── bspAdc/             # ADC driver (analog-to-digital conversion)
+├── bspClock/           # PLL and peripheral clock configuration
+├── bspCore/            # Cortex-M4 core utilities
+├── bspEepromDriver/    # EEPROM peripheral driver
+├── bspEthernet/        # ENET MAC driver
+├── bspFlexCan/         # FlexCAN hardware CAN controller driver
+├── bspFtm/             # FTM timer driver
+├── bspFtmPwm/          # FTM-based PWM output driver
+├── bspInterruptsImpl/  # Interrupt management implementation
+├── bspIo/              # GPIO / pin I/O driver
+├── bspMcu/             # MCU-level utilities
+├── bspTja1101/         # TJA1101 automotive Ethernet PHY driver
+├── bspUart/            # LPUART driver
+└── canflex2Transceiver/ # FlexCAN-to-ICanTransceiver adapter
+```
+
+Additionally, `platforms/s32k1xx/hardFaultHandler/` provides a hard fault handler and `platforms/s32k1xx/safety/` contains safety-related BSW modules.
+
+## StaticBsp: pre-lifecycle hardware initialisation
+
+`StaticBsp` is the first BSP object constructed—before the lifecycle manager starts. It holds all hardware resources that must be available from the very beginning of program execution: clocks, timers, I/O, ADC, PWM, and the CAN PHY.
+
+```cpp
+class StaticBsp
+{
+public:
+    StaticBsp();          // Calls initSystemTimer() in constructor
+    void init();          // Calls hwInit(): clocks, EEPROM, I/O, ADC, FTM, PWM
+    void shutdown();
+    void cyclic();        // Called every 10 ms from BspSystem
+
+    bios::CanPhy& getCanPhy();
+    eeprom::IEepromDriver& getEepromDriver();
+    bios::AnalogInput& getAdc();
+    bios::IEcuPowerStateController& getPowerStateController();
+
+private:
+    eeprom::EepromDriver  _eepromDriver;
+    bios::Output          _output;
+    bios::DigitalInput    _digitalInput;
+    bios::CanPhyCommon    _commonCanPhy;
+    bios::tFtm            _ftm4;
+    bios::PwmSupport      _pwmSupport;
+    bios::AnalogInput     _adc;
+};
+```
+
+### Hardware initialisation sequence
+
+`hwInit()` runs the following steps in order:
+
+<Steps>
+  <Step title="System timer">
+    `initSystemTimerHelper(false)` configures the SysTick and system timer peripherals.
+  </Step>
+  <Step title="EEPROM driver">
+    `_eepromDriver.init()` initialises the on-chip EEPROM peripheral.
+  </Step>
+  <Step title="Digital outputs and inputs">
+    `_output.init(0)` and `_digitalInput.init(0)` configure GPIO pins according to `ioConfiguration.h`.
+  </Step>
+  <Step title="ADC">
+    `_adc.init()` and `_adc.start()` enable the ADC and begin conversions on configured channels.
+  </Step>
+  <Step title="FTM4 and PWM">
+    `_ftm4.init(&bios::_cfgFtm4)` configures the FTM4 timer, then `_pwmSupport.init()` and `_ftm4.start()` bring PWM outputs online.
+  </Step>
+  <Step title="MPU configuration">
+    The MPU region descriptor is updated to grant supervisor and user read/write/execute access to the default memory region.
+  </Step>
+</Steps>
+
+<Note>
+On POSIX, `StaticBsp` only initialises the EEPROM driver. All the hardware steps above are exclusive to the S32K148EVB platform.
+</Note>
+
+## BspSystem: lifecycle-managed BSP operations
+
+`BspSystem` is a `SingleContextLifecycleComponent` added at **lifecycle level 1**, after `StaticBsp` is initialised but before application-level components start. It runs a 10 ms cyclic task that calls `StaticBsp::cyclic()`, which in turn drives the ADC and any periodic BSP logic.
+
+```cpp
+class BspSystem : public ::lifecycle::SingleContextLifecycleComponent
+{
+public:
+    BspSystem(::async::ContextType context, StaticBsp& staticBsp);
+
+    void init() override;
+    void run() override;     // schedules 10 ms recurring task
+    void shutdown() override;
+    void execute() override; // calls cyclic() and staticBsp.cyclic()
+};
+```
+
+Registration in `platformLifecycleAdd`:
+
+```cpp
+void platformLifecycleAdd(::lifecycle::LifecycleManager& lifecycleManager, uint8_t const level)
+{
+    if (level == 1U)
+    {
+        lifecycleManager.addComponent("bsp", bspSystem.create(TASK_BSP, staticBsp), level);
+    }
+    if (level == 2U)
+    {
+#ifdef PLATFORM_SUPPORT_CAN
+        lifecycleManager.addComponent("can", canSystem.create(TASK_CAN, staticBsp), level);
+#endif
+    }
+}
+```
+
+`CanSystem` at level 2 receives a reference to `staticBsp` so it can access the `CanPhy` for physical-layer control.
+
+## CAN hardware configuration
+
+The FlexCAN controller (CAN0) is configured in `bspConfiguration/include/bsp/can/canConfiguration.h`:
+
+```cpp
+bios::FlexCANDevice::Config const Can0Config = {
+    0x40024000U,                             // FlexCAN0 base address
+    can::AbstractCANTransceiver::BAUDRATE_HIGHSPEED,  // 500 kbit/s
+    // Timing: PRESDIV=0, PSEG1=4, PSEG2=2, PROPSEG=6
+    (0U << 24) | (0U << 22) | (4U << 19) | (2U << 16) | (6U << 0),
+    bios::Io::canTx,                         // PE5
+    bios::Io::canRx,                         // PE4
+    14,   // TX message buffers
+    2,    // RX FIFO filters
+    15,   // RX message buffers
+    0,
+    0
+};
+```
+
+The timing register encodes a **500 kbit/s** bit rate with an **88% sample point** (PSEG1=4, PSEG2=2, PROPSEG=6 gives 11 time quanta before the sample point out of 12 total).
+
+Interrupts for CAN0 message buffers 0–15 and 16–31 are enabled at priority 8 in `setupApplicationsIsr()`:
+
+```cpp
+SYS_SetPriority(CAN0_ORed_0_15_MB_IRQn, 8);
+SYS_SetPriority(CAN0_ORed_16_31_MB_IRQn, 8);
+SYS_EnableIRQ(CAN0_ORed_0_15_MB_IRQn);
+SYS_EnableIRQ(CAN0_ORed_16_31_MB_IRQn);
+```
+
+The `FlexCANDevice` class handles message buffer management, transmit queuing, interrupt processing, error counters, and bus state queries.
+
+## UART console
+
+A single UART instance (`Uart::Id::TERMINAL`) is defined for the S32K148EVB. It connects to the on-board OpenSDA USB-serial bridge and appears as a virtual COM port on the host PC. No extra hardware is needed to access the serial console.
+
+```cpp
+enum class Uart::Id : size_t
+{
+    TERMINAL,
+    INVALID,
+};
+```
+
+The console subsystem (`bspStdio` equivalent) routes character I/O through this UART instance, enabling the same interactive command shell available on the POSIX terminal.
+
+<Tip>
+Connect to the board's USB debug port and open a terminal at 115200 baud (8N1) to access the interactive console. The OpenSDA firmware enumerates the board as a standard CDC ACM serial device.
+</Tip>
+
+## Pin mapping overview
+
+The `bspIo` module enumerates every physical pin through the `PinId` enum. Key named pins on the S32K148EVB reference application:
+
+| Symbolic name    | Port/Pin | Function                        |
+| ---------------- | -------- | ------------------------------- |
+| `EVAL_DI_1`      | PA0      | Digital input 1                 |
+| `EVAL_DO_1`      | PA1      | Digital output 1                |
+| `canRx`          | PE4      | CAN0 receive                    |
+| `canTx`          | PE5      | CAN0 transmit                   |
+| `UART1_RX`       | PC6      | LPUART1 receive                 |
+| `UART1_TX`       | PC7      | LPUART1 transmit                |
+| `EVAL_POTI_ADC`  | PC18     | Potentiometer ADC input         |
+| `EVAL_ADC`       | PC19     | General-purpose ADC input       |
+| `EVAL_SW3`       | PC12     | Push-button switch 3            |
+| `EVAL_LED_RED`   | PE21     | RGB LED red channel             |
+| `EVAL_LED_GREEN` | PE22     | RGB LED green channel           |
+| `EVAL_LED_BLUE`  | PE23     | RGB LED blue channel            |
+| `TJA_MDIO`       | PB4      | Ethernet PHY MDIO data          |
+| `TJA_MDC`        | PB5      | Ethernet PHY MDC clock          |
+| `SAFETY_TEST`    | PD27     | Safety demo test pin (no wire)  |
+
+Pin multiplexing is configured by the `Io::fPinConfiguration` table in `ioConfiguration.h`, which assigns each physical pin an alternate function, direction, and filter setting.
+
+## Platform feature flags
+
+`Options.cmake` for `s32k148evb` enables the full set of supported subsystems:
+
+```cmake
+set(OPENBSW_PLATFORM s32k1xx)
+
+set(PLATFORM_SUPPORT_IO        ON  CACHE BOOL "Turn IO support on or off" FORCE)
+set(PLATFORM_SUPPORT_CAN       ON  CACHE BOOL "Turn CAN support on or off" FORCE)
+set(PLATFORM_SUPPORT_ETHERNET  ON  CACHE BOOL "Turn ethernet support on or off" FORCE)
+set(PLATFORM_SUPPORT_TRANSPORT ON  CACHE BOOL "Turn TRANSPORT support on or off" FORCE)
+set(PLATFORM_SUPPORT_UDS       ON  CACHE BOOL "Turn UDS support on or off" FORCE)
+set(PLATFORM_SUPPORT_WATCHDOG  ON  CACHE BOOL "Turn ON Watchdog support" FORCE)
+set(PLATFORM_SUPPORT_MPU       ON  CACHE BOOL "Turn ON MPU support" FORCE)
+set(PLATFORM_SUPPORT_STORAGE   ON  CACHE BOOL "Turn persistent storage on or off" FORCE)
+```
+
+`PLATFORM_SUPPORT_IO` is the main flag absent from POSIX—it gates all hardware GPIO, ADC, PWM, and digital I/O initialisation.
+
+## CMake presets
+
+The S32K148EVB target requires an ARM cross-compilation toolchain. Both GCC (`arm-none-eabi-gcc`) and Clang are supported:
+
+<Tabs>
+  <Tab title="GCC + FreeRTOS">
+    ```bash
+    cmake --preset s32k148-freertos-gcc
+    cmake --build --preset s32k148-freertos-gcc
+    ```
+  </Tab>
+  <Tab title="GCC + ThreadX">
+    ```bash
+    cmake --preset s32k148-threadx-gcc
+    cmake --build --preset s32k148-threadx-gcc
+    ```
+  </Tab>
+  <Tab title="Clang + FreeRTOS">
+    ```bash
+    cmake --preset s32k148-freertos-clang
+    cmake --build --preset s32k148-freertos-clang
+    ```
+  </Tab>
+  <Tab title="GCC + Rust + FreeRTOS">
+    ```bash
+    cmake --preset s32k148-rust-gcc
+    cmake --build --preset s32k148-rust-gcc
+    ```
+    Adds `BUILD_RUST=ON` for experimental Rust module integration.
+  </Tab>
+</Tabs>
+
+All S32K148EVB presets use the `Ninja Multi-Config` generator and default to the `RelWithDebInfo` build type (`-g3 -O2`). Pass `--config Debug` to build a debug binary.
+
+<Warning>
+You must have `arm-none-eabi-gcc` or a compatible ARM Clang toolchain on your `PATH` before running these presets. The toolchain files are in `cmake/toolchains/`.
+</Warning>
+
+## S32K148EVB vs POSIX: capability comparison
+
+| Capability              | S32K148EVB                     | POSIX                      |
+| ----------------------- | ------------------------------ | -------------------------- |
+| CAN                     | FlexCAN hardware, 500 kbit/s   | SocketCAN virtual/physical |
+| Console                 | LPUART via USB-serial bridge   | stdin/stdout               |
+| Timers                  | FTM hardware                   | POSIX monotonic clock      |
+| ADC                     | 12-bit hardware ADC            | Not available              |
+| PWM                     | FTM4 hardware PWM              | Not available              |
+| GPIO                    | Full port A–E pin control      | Not available              |
+| Ethernet                | ENET + TJA1101 (100 Mbit/s)   | TAP virtual interface      |
+| Watchdog                | Hardware watchdog enabled      | Disabled                   |
+| MPU                     | Hardware MPU enforced          | Disabled                   |
+| EEPROM                  | On-chip EEPROM peripheral      | File-backed emulation      |
+| Safety mechanisms       | `safety/` BSW modules active   | Stubs only                 |
+| `BspSystem` lifecycle   | Present (level 1)              | Absent                     |

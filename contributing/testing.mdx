@@ -1,0 +1,225 @@
+---
+title: "Writing and Running Unit Tests in Eclipse OpenBSW"
+description: "Unit test framework, naming conventions, mock patterns, CMake presets, code coverage with GCOV/LCOV, and how to run clang-tidy locally on OpenBSW."
+---
+
+Eclipse OpenBSW uses Google Test (GTest) for all unit tests. Tests live in each module's `test/` directory, but the build configuration and shared mocks they depend on live under `executables/unitTest/`. This separation keeps modules self-contained while allowing platform-specific configurations to be shared across modules.
+
+## Test framework
+
+OpenBSW bundles GTest sources directly in the repository. Read the [GTest Primer](https://google.github.io/googletest/primer.html) for a full introduction to the framework. For mock generation, use [genmock](https://github.com/sky-mart/genmock/) to create GoogleMock classes from your interfaces automatically.
+
+## Naming conventions
+
+When testing a C++ class, name the **test suite** after the class with a `Test` suffix. Name **test cases** descriptively in `CamelCase`, capturing the behavior under test:
+
+```cpp
+TEST_F(MemoryQueueTest, WriteToFullQueue)
+{
+    // ...
+}
+```
+
+## Test descriptions
+
+Expressive names alone are rarely sufficient. Every test case must have a Doxygen comment block before it with a mandatory brief description and an optional detailed description for longer tests. The description must make clear which feature of the class is being verified.
+
+```cpp
+/**
+ * Test if writing to a full MemoryQueue fails.
+ *
+ * The queue is filled completely with data. Afterwards, an attempt to write additional
+ * data is made. This should fail and the queue content should remain unchanged.
+ * Also, the write pointer should not have moved. The return value of the write operation
+ * should indicate the failure with the value MEMORY_QUEUE_FULL.
+ */
+TEST_F(MemoryQueueTest, WriteToFullQueue)
+{
+    // ...
+}
+```
+
+## Logic in tests
+
+Tests must not contain logic — no `if` statements. Expected values must be constants, not calculated results. Tests that compute their own expectations can mask bugs in the logic being tested.
+
+## Anonymous namespaces
+
+Wrap all test code in an anonymous namespace to prevent symbol name collisions across test translation units:
+
+```cpp
+#include <gtest/gtest.h>
+// ...
+
+namespace {
+
+/* Your tests go here! */
+
+} // namespace
+```
+
+## Mocks
+
+Write code that is testable without mocks whenever possible. Mocks are a last resort for tightly coupled modules.
+
+- Use `gmock` to create mocks — do not hand-write them.
+- If you need a mock for an interface, check whether one already exists in **the module that defines the interface**. If not, add it there, not in the consuming module.
+- Provide a mock for every interface your module exposes, and call every mock method at least once in your unit test to verify interface compatibility.
+- Always use `StrictMock` when instantiating:
+
+```cpp
+StrictMock<FooMock> fooMock;
+```
+
+## Test configurations
+
+Some modules require shared configuration data. To avoid duplication, put configuration into shared modules. Platform-specific BSP configurations belong in the platform-specific unit test directories; higher-level configurations can be shared across platforms.
+
+Configuration module locations:
+
+| Scope | Location |
+|---|---|
+| Platform dependent (POSIX) | `platforms/posix/unitTest/...` |
+| Platform dependent (S32K1XX) | `platforms/s32k1xx/unitTest/...` |
+| Platform independent | `executables/unitTest/...` |
+
+## Building and running tests
+
+<Steps>
+  <Step title="Configure the build">
+    Generate the build system for the unit test configuration. Use the `tests-posix-debug` preset for generic (platform-independent) modules:
+
+    ```bash
+    cmake --preset tests-posix-debug
+    ```
+
+    For platform-specific modules targeting S32K1XX:
+
+    ```bash
+    cmake --preset tests-s32k1xx-debug
+    ```
+  </Step>
+
+  <Step title="Build the tests">
+    Build all tests or a specific target:
+
+    ```bash
+    # Build all tests for generic modules
+    cmake --build --preset tests-posix-debug
+
+    # Build a specific target
+    cmake --build --preset tests-posix-debug --target <target>
+
+    # Example
+    cmake --build --preset tests-posix-debug --target ioTest
+    ```
+
+    To list all available targets:
+
+    ```bash
+    cmake --build --preset tests-posix-debug --target help
+    ```
+  </Step>
+
+  <Step title="Run the tests">
+    Run all tests in parallel using CTest:
+
+    ```bash
+    ctest --preset tests-posix-debug --parallel
+    ```
+  </Step>
+
+  <Step title="Clean the build">
+    To start fresh:
+
+    ```bash
+    cmake --build --preset tests-posix-debug --target clean
+    ```
+  </Step>
+</Steps>
+
+<Note>
+  If you modify any `CMakeLists.txt` files, re-format them before committing:
+
+  ```bash
+  cmake-format -i $(find . -name CMakeLists.txt | sed '/3rdparty\/.*\/CMakeLists\.txt/d')
+  ```
+</Note>
+
+## Test directory structure
+
+Unit tests are organized per-module and per-platform:
+
+```
+executables/unitTest/           # Platform-independent test configuration and mocks
+platforms/posix/unitTest/       # POSIX platform-specific configuration
+platforms/s32k1xx/unitTest/     # S32K1XX platform-specific configuration
+libs/<group>/<module>/test/     # Module-local test suites and test cases
+```
+
+A typical module test directory:
+
+```
+test/
+├── include/<module>/   # Test-only headers (fixtures, helpers)
+├── src/<module>/       # Test source files
+├── mock/               # Private mocks only needed by this module's tests
+│   ├── include/
+│   └── src/
+└── CMakeLists.txt
+```
+
+## CMake test target structure
+
+The standard `CMakeLists.txt` pattern for a module's test executable:
+
+```cmake
+add_executable(<module>Test src/...)
+target_include_directories(<module>Test PRIVATE ...)
+target_link_libraries(<module>Test PRIVATE gtest_main ...)
+gtest_discover_tests(<module>Test PROPERTIES LABELS "<module>Test")
+```
+
+Use `gtest_discover_tests` rather than registering tests manually so that CTest can discover and run individual test cases.
+
+## Compiler warnings in tests
+
+Unit tests are compiled with GCC using the following flags, all treated as errors:
+
+| Flag | Effect |
+|---|---|
+| `-Wall` | Enables all common warnings |
+| `-Wvla` | Warns on variable-length arrays |
+| `-Woverloaded-virtual` | Warns when a function hides a base class virtual |
+| `-Werror` | Treats all warnings as errors |
+
+Fix all warnings in test code before submitting. A warning that is silently ignored in a test may hide a real bug in the code under test.
+
+## Running clang-tidy locally
+
+Build with the `tests-posix-debug` preset to generate `compile_commands.json` at `build/tests/posix/Debug/compile_commands.json`, then run clang-tidy against the desired files:
+
+<CodeGroup>
+
+```bash Via run-clang-tidy
+run-clang-tidy-17 \
+  -p build/tests/posix/Debug \
+  -export-fixes findings.yaml \
+  "libs/bsw/myModule/.*"
+```
+
+```bash Via CI script
+python3 .ci/clang-tidy.py \
+  --build_directory build/tests/posix/Debug \
+  --output_file findings.yaml
+```
+
+```bash Single file
+clang-tidy-17 \
+  -p build/tests/posix/Debug \
+  libs/bsw/myModule/src/myModule/MyClass.cpp
+```
+
+</CodeGroup>
+
+Use the dev container from the root `docker-compose.yaml` to ensure you have the same LLVM version as CI (LLVM 17).

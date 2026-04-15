@@ -1,0 +1,238 @@
+---
+title: "Eclipse OpenBSW POSIX Platform: Build and Test Guide"
+description: "Install gcc, cmake, and ninja on Ubuntu or WSL, build the POSIX reference app, run unit tests with CMake presets, and set up vcan0 for SocketCAN testing."
+---
+
+The POSIX platform lets you build and run the full Eclipse OpenBSW reference application on any standard Linux host — including Windows Subsystem for Linux — without automotive hardware. The same console, CAN stack, UDS diagnostics, Ethernet, and lifecycle management that run on the NXP S32K148EVB are all available through a terminal interface and SocketCAN virtual devices. This page walks through every step needed to go from a fresh Ubuntu installation to a running binary and passing unit tests.
+
+<Tabs>
+  <Tab title="Ubuntu">
+    These steps apply to Ubuntu 22.04 LTS (Jammy) and later releases running natively on x86-64.
+  </Tab>
+  <Tab title="WSL (Windows)">
+    These steps apply to Ubuntu 22.04 running under WSL2 on Windows. Open an Ubuntu shell from the Start menu or Windows Terminal before continuing.
+  </Tab>
+</Tabs>
+
+## Install build dependencies
+
+The `build-essential` package provides `gcc` and `make`. Install it together with `ninja-build`:
+
+```bash
+sudo apt install build-essential ninja-build
+```
+
+You also need CMake 3.28 or later. On Ubuntu 22.04 the `snap` package provides a recent version:
+
+```bash
+sudo snap install cmake --classic
+```
+
+On Ubuntu 24.04 (Noble) and later, the `apt` package is recent enough:
+
+```bash
+sudo apt install cmake
+```
+
+Verify the installed version is at least 3.28:
+
+```bash
+cmake --version
+```
+
+## Build the reference application
+
+With the dependencies installed, run the following commands in the repository root. No Docker is required for this path.
+
+<Steps>
+  <Step title="Configure with the POSIX preset">
+    ```bash
+    cmake --preset posix
+    ```
+
+    This generates build files in `build/posix/` targeting POSIX with FreeRTOS.
+  </Step>
+
+  <Step title="Compile (Release)">
+    ```bash
+    cmake --build --preset posix --parallel
+    ```
+
+    The ELF is written to:
+
+    ```text
+    build/posix/executables/referenceApp/application/Release/app.referenceApp.elf
+    ```
+  </Step>
+
+  <Step title="Run the application">
+    ```bash
+    build/posix/executables/referenceApp/application/Release/app.referenceApp.elf
+    ```
+
+    You should see lifecycle output in your terminal. Press `Ctrl-C` to exit.
+  </Step>
+</Steps>
+
+## Available POSIX CMake presets
+
+The table below lists all presets relevant to the POSIX platform. Pass the preset name to `cmake --preset` and `cmake --build --preset`.
+
+| Preset name | Description |
+|---|---|
+| `posix` | Reference app, POSIX + FreeRTOS, Release by default |
+| `posix-freertos` | Explicit alias for POSIX + FreeRTOS |
+| `posix-threadx` | Reference app, POSIX + ThreadX |
+| `posix-rust` | Reference app, POSIX + FreeRTOS with Rust components enabled |
+| `tests-posix-debug` | Unit tests for POSIX and generic modules, Debug |
+| `tests-posix-release` | Unit tests for POSIX and generic modules, Release |
+
+<Note>
+  All presets require CMake 3.28 or later (`cmakeMinimumRequired` is enforced in `CMakePresets.json`).
+</Note>
+
+## Run unit tests
+
+Unit tests are built with separate presets and run via `ctest`.
+
+<Steps>
+  <Step title="Configure the test build">
+    ```bash
+    cmake --preset tests-posix-debug
+    ```
+  </Step>
+
+  <Step title="Build the tests">
+    ```bash
+    cmake --build --preset tests-posix-debug
+    ```
+  </Step>
+
+  <Step title="Run all tests">
+    ```bash
+    ctest --preset tests-posix-debug
+    ```
+  </Step>
+</Steps>
+
+### Generate a code coverage report
+
+GCOV and LCOV are used to measure which lines and functions are exercised by the test suite. Install LCOV first:
+
+```bash
+sudo apt install lcov
+```
+
+After building and running the tests, capture and process coverage data:
+
+```bash
+# Capture raw coverage data
+lcov --capture --directory . \
+  --output-file build/tests/posix/Debug/coverage_unfiltered.info
+
+# Filter out third-party and mock code
+lcov --remove build/tests/posix/Debug/coverage_unfiltered.info \
+  '*libs/3rdparty/googletest/*' \
+  '*/mock/*' \
+  '*/gmock/*' \
+  --output-file build/tests/posix/Debug/coverage.info
+
+# Generate an HTML report
+genhtml build/tests/posix/Debug/coverage.info \
+  --output-directory build/tests/posix/Debug/coverage
+```
+
+Open `build/tests/posix/Debug/coverage/index.html` in a browser to view the report.
+
+## Optional: Rust support
+
+To build OpenBSW with Rust components for the POSIX platform, install Rust 1.90.0 to match the CI toolchain:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain 1.90.0
+```
+
+Then use the Rust-enabled preset:
+
+```bash
+cmake --preset posix-rust
+cmake --build --preset posix-rust --parallel
+```
+
+## Set up SocketCAN (vcan0) for CAN testing
+
+The POSIX build uses SocketCAN when it is available on the host, which lets you develop and test CAN-based features — including UDS/DoCAN — without any CAN hardware by using the `vcan0` virtual interface.
+
+<Warning>
+  The default WSL2 kernel does **not** include CAN modules. On WSL you must build a custom kernel with CAN support enabled before the steps below will work. See the [WSL SocketCAN setup guide](https://github.com/eclipse-openbsw/openbsw/blob/main/doc/dev/learning/setup/setup_wsl_socketcan.rst) in the source repository for full instructions.
+</Warning>
+
+### Load CAN kernel modules
+
+On native Ubuntu, load the modules each session (or add them to `/etc/modules` for persistence):
+
+```bash
+sudo modprobe can
+sudo modprobe can-raw
+sudo modprobe vcan
+```
+
+### Create the virtual CAN interface
+
+```bash
+sudo ip link add dev vcan0 type vcan
+sudo ip link set vcan0 mtu 16
+sudo ip link set up vcan0
+```
+
+Verify the interface is up:
+
+```bash
+ifconfig vcan0
+```
+
+Expected output:
+
+```text
+vcan0: flags=193<UP,RUNNING,NOARP>  mtu 16
+        unspec 00-00-00-00-00-00-00-00-00-00-00-00-00-00-00-00  txqueuelen 1000  (UNSPEC)
+        RX packets 0  bytes 0 (0.0 B)
+        TX packets 0  bytes 0 (0.0 B)
+```
+
+### Install SocketCAN utilities and verify
+
+```bash
+sudo apt install can-utils
+```
+
+Open two terminals. In the first, listen for frames:
+
+```bash
+candump vcan0
+```
+
+In the second, send a test frame:
+
+```bash
+cansend vcan0 321#AABBCCDDEEFF
+```
+
+The first terminal should print:
+
+```text
+vcan0  321   [6]  AA BB CC DD EE FF
+```
+
+Your POSIX build will now use `vcan0` automatically when CAN features are exercised.
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="S32K148 setup" icon="microchip" href="/getting-started/s32k148-setup">
+    Cross-compile for the NXP S32K148EVB and flash the board over USB with GDB.
+  </Card>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Read about the full architecture and feature set of Eclipse OpenBSW.
+  </Card>
+</Columns>

@@ -1,0 +1,279 @@
+---
+title: "Coding Guidelines for Eclipse OpenBSW Contributors"
+description: "C++ naming conventions, code formatting, module structure, clang-tidy enforcement, and documentation requirements for contributing to Eclipse OpenBSW."
+---
+
+Eclipse OpenBSW enforces a consistent set of coding practices across all modules to make the codebase safe, readable, and maintainable by contributors from different domains. These rules apply to all code in the repository, including third-party integrations, unless explicitly stated otherwise. Most of them are enforced automatically by clang-tidy in CI so you catch issues before code review.
+
+## Clang-tidy enforcement
+
+Clang-tidy runs as part of the CI pipeline. The configuration lives in `.clang-tidy` at the repository root. The CI script is `.ci/clang-tidy.py`, which invokes the LLVM helper tool `run-clang-tidy` against all compilation units recorded in `compile_commands.json`.
+
+**Pull request runs** restrict clang-tidy to changed files only. The workflow:
+
+1. Checks out with full history
+2. Fetches the relevant base and head commits
+3. Computes changed source and header files from `git diff` (`.c`, `.cc`, `.cpp`, `.h`, `.hh`, `.hpp`, `.hxx`)
+4. Resolves changed headers to affected translation units via `ninja -t deps`
+5. Skips clang-tidy when no translation units are selected
+6. Otherwise runs clang-tidy for the selected units only
+
+**Merge queue runs and pushes to `main`** always run the full repository scan regardless of changed scope.
+
+### Running clang-tidy locally
+
+Use the dev container defined in the root `docker-compose.yaml`. Build with a unit test configuration to generate `compile_commands.json` at `build/tests/posix/Debug/compile_commands.json` when using the `tests-posix-debug` preset.
+
+<CodeGroup>
+
+```bash Using run-clang-tidy
+run-clang-tidy-17 \
+  -p <path_to_compile_commands_directory> \
+  -export-fixes <output_file_for_ct_findings> \
+  <regex_for_files_to_analyze>
+```
+
+```bash Using the CI script
+python3 .ci/clang-tidy.py \
+  --build_directory <path_to_compile_commands_directory> \
+  --output_file <output_file_for_ct_findings>
+```
+
+```bash Single file
+clang-tidy-17 -p <path_to_compile_commands_directory> <source_file>
+```
+
+</CodeGroup>
+
+## Secure coding practices
+
+<AccordionGroup>
+  <Accordion title="Validate all input">
+    Validate input from every untrusted source: command-line arguments, network interfaces, environment variables, and user-controlled files. Proper validation eliminates the majority of software vulnerabilities.
+  </Accordion>
+
+  <Accordion title="Treat compiler warnings as errors">
+    Compile with the highest warning level and fix all warnings before committing. Unit tests are compiled with GCC using `-Wall -Wvla -Woverloaded-virtual -Werror`. Target builds must also treat warnings as errors; if the target compiler cannot do this, the pre-commit verifier rejects builds with warnings in the log.
+
+    Third-party code is held to the same standard: fix warnings in vendored code if possible, or handle them explicitly.
+  </Accordion>
+
+  <Accordion title="Use static and dynamic analysis tools">
+    In addition to clang-tidy, use static and dynamic analysis tools to detect security flaws before they reach production.
+  </Accordion>
+
+  <Accordion title="Keep it simple">
+    Keep designs as small and simple as possible. Complex designs increase implementation errors and make security assurance dramatically more expensive.
+  </Accordion>
+
+  <Accordion title="Default deny">
+    Base access decisions on permission rather than exclusion. Access is denied by default; the protection scheme identifies conditions under which access is permitted.
+  </Accordion>
+
+  <Accordion title="Least privilege">
+    Every process executes with the minimum privileges needed to complete its task. Elevated permissions are held for the shortest time possible.
+  </Accordion>
+
+  <Accordion title="Sanitize data sent to subsystems">
+    Sanitize all data passed to complex subsystems — command shells, databases, COTS components — before invoking them. The calling process is responsible for this because the subsystem has no context to do it itself.
+  </Accordion>
+
+  <Accordion title="Defense in depth">
+    Layer multiple defensive strategies so that if one fails, another limits the impact. Combine secure coding with secure runtime environments.
+  </Accordion>
+</AccordionGroup>
+
+## C++ naming conventions
+
+### General rules
+
+- All names must be in English.
+- Names must reveal intent — why something exists and what it does.
+- Names should be as short as possible while remaining descriptive. Avoid both ambiguity (`address`) and gratuitous verbosity (`BspEthernetControllerInstanceManager`).
+
+### Type and class names
+
+Types use `UpperCamelCase` (rule CPP-004). Abbreviations are camel-cased: `Can`, not `CAN`.
+
+```cpp
+using TcpipEventManager = ::os::EventManager<task_tcpip>;
+class CanTransceiver;             // regular class
+class ITransportMessageProvider;  // interface — prefixed with I
+class CanTransceiverMock;         // mock — postfixed with Mock
+```
+
+### Variable names
+
+Variables use `lowerCamelCase` with no prefix, except member variables (rule CPP-005). Hungarian notation is not used.
+
+Member variables of `class`, `struct`, or `union` are prefixed with `_` (rule CPP-013). POD structs (all public, no functions) may omit the prefix (rule CPP-014). Never mix prefix styles within a module (rule CPP-015).
+
+```cpp
+Particle higgsBoson;           // local variable
+
+class CanTransceiver
+{
+    ::etl::intrusive_forward_list<ICanFrameListener, ::etl::forward_link<0>> _listeners; // member
+};
+```
+
+### Constant names
+
+Static storage duration constants (`global const`, `constexpr`, `static const`) use `ALL_CAPITAL_LETTERS` with underscores (rule CPP-006). Other constants follow the variable convention (rule CPP-007).
+
+```cpp
+const int SOME_GLOBAL_CONSTANT = 1337;
+
+class Life
+{
+public:
+    static const MEANING = 42;
+};
+```
+
+### Function names
+
+Functions use `lowerCamelCase` (rule CPP-008). Use verbs; pick one word per concept (`get`, not a mix of `fetch`, `retrieve`, and `get`). The object type is implicit from the signature — avoid restating it in the name.
+
+```cpp
+// good
+class CanTransceiver
+{
+public:
+    ErrorCode send(const CanFrame& frame);
+    static bool addGlobalListener(ICanFrameListener& listener);
+};
+
+// bad
+class CanTransceiver
+{
+public:
+    ErrorCode SendFrame(const CanFrame& frame);       // wrong case, redundant type
+    static bool AddGlobalListener(ICanFrameListener& listener);
+};
+```
+
+Boolean functions and variables start with `is` or `has`, and functions prefixed with those words must return `bool` (rule CPP-020). Avoid negated boolean names like `isNotFound` — they produce hard-to-read double negatives (rule CPP-021).
+
+### Namespace and module names
+
+Namespaces use all lowercase (rule CPP-016). Module names use `lowerCamelCase` (rule CPP-023):
+
+```
+// good modules
+doip   cpp2Crypto   osUtils   noInitRam
+
+// bad modules
+cpp2can   state_machine   mymodule   YourModule
+```
+
+### File names
+
+Files containing a single class are named after that class in `PascalCase` with `.h` for headers and `.cpp` for sources (rules CPP-017, CPP-018). Files with only free functions use `camelCase` names (rule CPP-022).
+
+## Class conventions
+
+- Constructors must have empty bodies; initialize members in the initializer list.
+- Interface destructors are `protected` and non-virtual (rule CPP-024).
+- Non-base classes are declared `final` with a public non-virtual destructor (rule CPP-025).
+- Prefer attribute-style accessor functions over `get`/`set` pairs.
+- Use `=default` and `=delete` to be explicit about compiler-generated special members.
+- Virtual functions must specify exactly one of `virtual`, `override`, or `final`.
+- Prefer composition over inheritance; use `class` hierarchies only when genuinely necessary.
+- Member declaration order: types → constructors/destructor → functions → data, with `public` before `protected` before `private`.
+
+## Code formatting
+
+The repository uses clang-format. Format rules are defined in `.clang-format` at the repository root. After modifying any `CMakeLists.txt` file, also run:
+
+```bash
+cmake-format -i $(find . -name CMakeLists.txt | sed '/3rdparty\/.*\/CMakeLists\.txt/d')
+```
+
+## Module structure
+
+Every module follows a standard directory layout:
+
+```
+.
+├── include/<module>/   # Public headers
+├── src/<module>/       # Sources; mirrors namespace hierarchy
+├── doc/                # Documentation (index.rst and supplementary files)
+│   └── index.rst
+├── mock/               # Optional: mocks for use by other modules' tests
+│   ├── include/<module>/
+│   ├── src/<module>/
+│   └── CMakeLists.txt
+├── test/               # Unit tests and private test mocks
+│   ├── include/<module>/
+│   ├── src/<module>/
+│   ├── mock/
+│   └── CMakeLists.txt
+├── tools/              # Optional: module-specific scripts or tools
+├── module.spec         # Module metadata (required, even if empty)
+└── CMakeLists.txt
+```
+
+### module.spec
+
+Every module requires a `module.spec` YAML file. Only properties that differ from their defaults need to be listed; an empty file is valid and simply indicates all defaults apply.
+
+```yaml
+std_c: c                    # Minimum C standard. [c, c99]  Default: c
+std_cxx: c++17              # Minimum C++ standard. [c++17, c++20, c++23]  Default: c++17
+architectures:              # [16bit, 32bit, 64bit]  Default: [32bit, 64bit]
+    - 32bit
+    - 64bit
+safety: true                # ASIL-D capable; extra safety tests run  Default: false
+security: true              # Security capable; extra security tests run  Default: false
+unit_test: false            # Module must have a unit test  Default: true
+```
+
+<Note>
+  Even if all values match their defaults, you must still create an empty `module.spec` file — its presence is what marks the directory as a module.
+</Note>
+
+### CMakeLists.txt structure
+
+```cmake
+# Module library
+add_library(<module> src/<module>/...)
+target_include_directories(<module> PUBLIC include)
+target_link_libraries(<module> PUBLIC ... PRIVATE ...)
+
+# Test executable
+add_executable(<module>Test src/...)
+target_include_directories(<module>Test PRIVATE ...)
+target_link_libraries(<module>Test PRIVATE gtest_main ...)
+gtest_discover_tests(<module>Test PROPERTIES LABELS "<module>Test")
+
+# Mock library (optional)
+add_library(<module>Mock src/...)
+target_include_directories(<module>Mock PUBLIC include)
+target_link_libraries(<module>Mock PUBLIC gmock ... PRIVATE ...)
+```
+
+Use only standard CMake commands. Do not use CMake functions from third-party CMake utilities.
+
+## Documentation requirements
+
+New modules must include a `doc/index.rst` with at minimum:
+
+- A description of what the module does
+- Its public API surface
+- Usage examples
+
+Public API headers must use Doxygen-style comments (`/** ... */`) for all public classes, functions, and non-obvious parameters. Use backslash tags (`\param`, `\return`) rather than at-sign tags (`@param`). The first sentence up to the first `.` or blank line is treated as the brief description; the `\brief` tag itself can be omitted.
+
+```cpp
+/**
+ * Processes the storage job asynchronously.
+ *
+ * \param job Job to process. Must remain valid until the callback fires.
+ */
+virtual void process(StorageJob& job) = 0;
+```
+
+## Third-party code
+
+Third-party code is subject to the same standards as first-party code. Compiler warnings in vendored code must be fixed or explicitly suppressed with documentation. Do not vendor code that cannot be maintained to these standards without a strong justification documented in the PR.

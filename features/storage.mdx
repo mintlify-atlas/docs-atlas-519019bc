@@ -1,0 +1,253 @@
+---
+title: "Persistent Storage: EEPROM and Flash API"
+description: "Learn how OpenBSW's storage module provides a unified, async-callback API for reading and writing blocks to EEPROM and flash-backed storage devices."
+---
+
+The storage module gives your application a single, hardware-agnostic interface for persisting blocks of data at runtime — whether you're targeting EEPROM or software-emulated flash. Instead of coupling your application code to a specific device driver, you allocate a `StorageJob`, describe what you want to read or write, and hand it to the storage pipeline. The result arrives through an asynchronous callback, keeping your task context free while the driver layer does its work.
+
+## Key classes
+
+The module is split into two groups: data-carrier classes that describe a job and its buffers, and storage classes that form a composable pipeline.
+
+<AccordionGroup>
+  <Accordion title="Data classes">
+    | Class | Role |
+    |---|---|
+    | `StorageJob` | Holds all job state: type (read/write), block ID, result, callback, and optional offset. Lives in the caller's stack or as a member. |
+    | `LinkedBuffer` | Wraps an `etl::span` over a C-array. Buffers can be chained via `setNext` to cover non-contiguous memory regions. |
+  </Accordion>
+
+  <Accordion title="Storage classes">
+    | Class | Role |
+    |---|---|
+    | `IStorage` | Interface with a single method: `void process(StorageJob& job)`. All storages implement this. |
+    | `MappingStorage` | Multiplexes incoming block IDs to outgoing storages and IDs using a static config table. Thread-safe. |
+    | `QueuingStorage` | Switches to a configured task context before forwarding to a delegate; queues jobs while the delegate is busy. Thread-safe. |
+    | `EepStorage` | Low-level storage for EEPROM-like devices; manages data layout and optional CRC error detection. Not thread-safe. |
+    | `FeeStorage` | Low-level storage for software flash-EEPROM emulation. Not thread-safe. |
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+  `MappingStorage` and `QueuingStorage` are thread-safe and can be shared across tasks. `EepStorage` and `FeeStorage` must only be accessed from their designated driver context. The `init()`, `initRead()`, and `initWrite()` methods on `StorageJob` are not thread-safe and must be called from a single owner before handing the job off.
+</Note>
+
+## Default storage pipeline
+
+The reference application uses a tree of storage objects. Users call `MappingStorage`, which delegates to per-device `QueuingStorage` instances, which in turn switch context before calling the low-level drivers.
+
+```
+User → MappingStorage → EepQueuingStorage → EepStorage (driver context)
+                      → FeeQueuingStorage → FeeStorage (driver context)
+```
+
+Both queuing storages run their delegates in the same driver context by default, but each can be configured independently.
+
+## Block configuration
+
+Block layout is configured with two static arrays defined in `StorageSystem.h`.
+
+`MAPPING_CONFIG` maps incoming block IDs to outgoing block IDs and the outgoing storage index:
+
+```cpp
+// From executables/referenceApp/application/include/systems/StorageSystem.h
+static constexpr uint8_t EEP_STORAGE_ID = 0;
+static constexpr uint8_t FEE_STORAGE_ID = 1;
+
+static constexpr ::storage::MappingConfig MAPPING_CONFIG[] = {
+    {
+        0xa01,          /* block ID (uint32_t) */
+        0,              /* outgoing block ID (uint32_t) */
+        EEP_STORAGE_ID  /* outgoing storage index (uint8_t) */
+    },
+    {
+        0xa02,
+        1,
+        EEP_STORAGE_ID
+    },
+    {
+        0xb01,
+        2,
+        EEP_STORAGE_ID
+    },
+    {
+        0xb02,
+        0,
+        FEE_STORAGE_ID
+    },
+};
+```
+
+`EEP_BLOCK_CONFIG` describes the physical layout for each EEPROM-backed block. Entries must not overlap: each address must be at least `address + size + header_size` of the previous block (header is 4 bytes when error detection is enabled, otherwise 0).
+
+```cpp
+static constexpr ::storage::EepBlockConfig EEP_BLOCK_CONFIG[] = {
+    {
+        10,   /* EEPROM address (uint32_t) */
+        8,    /* size in bytes (uint16_t; without the 4-byte header) */
+        true  /* error detection enabled? (bool) */
+    },
+    {
+        22,
+        1,
+        false
+    },
+    {
+        23,
+        5,
+        false
+    },
+};
+```
+
+<Warning>
+  The order in which outgoing storages are passed to `MappingStorage` during construction must match the storage indices in `MAPPING_CONFIG`. Index 0 must be `_eepQueuingStorage`, index 1 must be `_feeQueuingStorage`.
+</Warning>
+
+## Storage object declarations
+
+The sizes of the config arrays are computed at compile time and passed as template parameters:
+
+```cpp
+// From executables/referenceApp/application/include/systems/StorageSystem.h (BEGIN declaration)
+::eeprom::IEepromDriver& _eepDriver;
+
+static constexpr size_t EEP_CONFIG_SIZE
+    = sizeof(EEP_BLOCK_CONFIG) / sizeof(::storage::EepBlockConfig);
+
+static constexpr size_t MAX_DATA_SIZE = 8; // largest size defined in EEP_BLOCK_CONFIG
+
+::storage::declare::EepStorage<EEP_CONFIG_SIZE, MAX_DATA_SIZE> _eepStorage;
+::storage::FeeStorage _feeStorage;
+
+::storage::QueuingStorage _eepQueuingStorage;
+::storage::QueuingStorage _feeQueuingStorage;
+
+static constexpr size_t MAPPING_CONFIG_SIZE
+    = sizeof(MAPPING_CONFIG) / sizeof(::storage::MappingConfig);
+
+::storage::declare::MappingStorage<
+    MAPPING_CONFIG_SIZE,
+    2 /* number of delegate storages */,
+    2 /* max simultaneous jobs */>
+    _mappingStorage;
+```
+
+## Preparing and submitting a job
+
+<Steps>
+  <Step title="Allocate a StorageJob">
+    Declare `StorageJob` as a class member or on the stack. Because the job object must remain valid until the callback fires, stack-allocated jobs are only safe if the declaring scope outlives the entire async operation.
+
+    ```cpp
+    ::storage::StorageJob _storageJob;
+    ```
+  </Step>
+
+  <Step title="Create a buffer">
+    Provide a `LinkedBuffer` wrapping an `etl::span` over your data. Read buffers use `uint8_t`; write buffers use `uint8_t const` because the storage module will not modify the source data.
+
+    ```cpp
+    // From DemoSystem.cpp (BEGIN storage buffers)
+    , _storageReadBuf(
+          ::etl::span<uint8_t>(reinterpret_cast<uint8_t*>(&_storageData), sizeof(_storageData)))
+    , _storageWriteBuf(
+          ::etl::span<uint8_t const>(reinterpret_cast<uint8_t const*>(&_storageData.charParam0), 1))
+    ```
+  </Step>
+
+  <Step title="Initialize the job">
+    Set the block ID, callback, buffer, and optional byte offset into the block:
+
+    ```cpp
+    // From DemoSystem.cpp (BEGIN trigger storage read)
+    _storageJob.init(0xa01 /* block ID */, _jobDoneCallback);
+    _storageJob.initRead(_storageReadBuf, 0 /* start offset */);
+    _storage.process(_storageJob);
+    ```
+
+    Set any job-state flags *before* calling `process()`. The callback can execute synchronously in a higher-priority context — flags set after the call may be overwritten immediately.
+  </Step>
+
+  <Step title="Handle the callback">
+    The callback receives the original `StorageJob` by reference. Inspect the result and, if writing, re-initialize the same job object and submit it again:
+
+    ```cpp
+    // From DemoSystem.cpp (BEGIN storage job callback)
+    void DemoSystem::storageJobDone(::storage::StorageJob& job)
+    {
+        if (job.is<::storage::StorageJob::Type::Read>())
+        {
+            if (job.hasResult<::storage::StorageJob::Result::DataLoss>())
+            {
+                // data uninitialized or corrupt, initialize
+                (void)memset(&_storageData, 0, sizeof(_storageData));
+            }
+            Logger::debug(
+                DEMO,
+                "Storage read done, result=%d, size=%d, charParam0=0x%X",
+                (int)job.getResult().index(),
+                (int)job.getRead().getReadSize(),
+                _storageData.charParam0);
+
+            // update the data and trigger a write job
+            ++_storageData.charParam0;
+            job.init(0xa01, _jobDoneCallback);
+            job.initWrite(_storageWriteBuf, 4 /* start offset */);
+            _storage.process(job);
+        }
+        else
+        {
+            Logger::debug(DEMO, "Storage write done, result=%d", (int)job.getResult().index());
+        }
+    }
+    ```
+  </Step>
+</Steps>
+
+## Async callback safety considerations
+
+The callback runs in the storage's task context, which is typically *different* from the user context. Keep the following rules in mind:
+
+- Do not delete the `StorageJob` or any associated `LinkedBuffer` until after the callback returns.
+- Do not modify the job or its buffers while the job is in flight.
+- Do not call `process()` on a job that is already ongoing.
+- You cannot cancel an ongoing job.
+- Race conditions between the user context and driver context are the caller's responsibility. Use appropriate synchronization for any shared data accessed from both the callback and your task.
+- Completion order across multiple simultaneous jobs is not guaranteed. FIFO is most likely, but errors and task priorities can change the order.
+
+<Warning>
+  When calling a low-level storage such as `EepStorage` directly (without a `QueuingStorage` in between), the callback runs synchronously in the user context. Triggering another job from inside such a callback causes direct recursion. If the recursion is too deep, the stack will overflow. Prefer the full pipeline with `QueuingStorage` to avoid this.
+</Warning>
+
+## Handling errors
+
+When `job.hasResult<StorageJob::Result::Error>()` is true, do not retry. Errors almost always indicate a configuration mistake, a bug in application code, or a hardware failure. Retrying a hardware failure can cause additional data loss. Enter an error state instead and log sufficient information for later analysis.
+
+`Result::DataLoss` is a normal condition on first boot or after a corrupt write; it signals that the stored block is absent or unreadable, and you should initialize your RAM buffer with safe defaults.
+
+## StorageSystem lifecycle integration
+
+`StorageSystem` wraps all storage objects in a lifecycle component. Other systems access the mapper through `StorageSystem::getStorage()`, which returns an `IStorage&`:
+
+```cpp
+::storage::IStorage& getStorage() { return _mappingStorage; }
+```
+
+The system is ready to accept jobs after it transitions to the `run` state. Do not call `process()` before that point.
+
+## Extending the pipeline
+
+Because every storage object implements `IStorage`, you can compose them freely:
+
+<AccordionGroup>
+  <Accordion title="Single-user systems">
+    Leave out `QueuingStorage` and have the mapper call low-level storages directly. Everything, including the callback, runs in the same context.
+  </Accordion>
+  <Accordion title="Single-delegate systems">
+    If the mapper has only one delegate, you can remove the mapper entirely and let users call `QueuingStorage` directly (multi-user) or the low-level storage directly (single-user).
+  </Accordion>
+  <Accordion title="Custom storage types">
+    Implement `IStorage` to add new capabilities: encrypted storage, write-deferred storage, proxy storage that forwards jobs over a network, or an adapter around a legacy API. Prefer composition over inheritance when reusing existing storage behavior.
+  </Accordion>
+</AccordionGroup>

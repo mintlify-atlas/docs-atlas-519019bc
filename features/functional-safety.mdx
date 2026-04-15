@@ -1,0 +1,158 @@
+---
+title: "Functional Safety Support in Eclipse OpenBSW"
+description: "Overview of OpenBSW's ISO 26262 functional safety mechanisms: watchdog, MPU, ECC, ROM check, IO monitoring, and the safety module structure."
+---
+
+Eclipse OpenBSW provides a set of reusable safety mechanisms to support compliance with ISO 26262. These mechanisms are demonstrated end-to-end in the ReferenceApp targeting the S32K148 microcontroller, but the generic modules are platform-independent and can be adapted to any project. Safety always depends on platform-specific hardware features and must be developed according to the safety manual of your controller, your project requirements, and your stakeholder needs.
+
+## Implemented safety features
+
+The ReferenceApp includes the following functional safety capabilities:
+
+- **Watchdog** with a startup fast-test to verify the watchdog itself is functioning correctly before the application starts
+- **Memory Protection Unit (MPU)** configuration to restrict write access to safety RAM and safety task stack memory regions
+- **ECC (Error Correcting Code)** support for RAM and flash memory
+- **CRC-based ROM check** over safety-relevant memory regions at runtime
+- **IO configuration monitoring** to detect unintended changes to safety-critical pin configuration registers
+- **Safety event handling** via `safeSupervisor`, which responds to events such as watchdog startup failures by logging the error and triggering a software reset
+
+## Code partition
+
+OpenBSW separates safety code into four layers based on scope:
+
+| Layer | Location | Purpose |
+|---|---|---|
+| Generic | `libs/safety/` | Platform-independent, project-independent safety code |
+| Platform specific | `platforms/<platform_name>/safety/` | Safety code that depends on a specific MCU |
+| Project specific, platform independent | `executables/referenceApp/safety/` | Project logic that works across platforms |
+| Project and platform specific | `executables/referenceApp/platforms/<platform_name>/safety/` | Code specific to both project and platform |
+
+Following this partition makes it easier to reuse generic modules across multiple projects and swap platform-specific implementations independently.
+
+## Safety modules
+
+<AccordionGroup>
+  <Accordion title="safeMemory">
+    Implements MPU configuration, defines access rights for safety RAM and stack regions, provides ECC support for RAM and flash, and includes a ROM check that calculates CRC over safety-relevant regions.
+  </Accordion>
+
+  <Accordion title="safeLifecycle">
+    The central coordination point for all initialization and cyclic calls of safety-relevant components. All safety module `init()` and cyclic calls flow through here.
+  </Accordion>
+
+  <Accordion title="safeSupervisor">
+    Handles safety-related events. When a monitor triggers (for example, when the watchdog startup test fails), `safeSupervisor` logs the event and initiates a software system reset.
+  </Accordion>
+
+  <Accordion title="safeWatchdog">
+    Manages the watchdog peripheral and provides the safety checks, including the startup fast-test. Initialize as early as possible and service the watchdog at regular intervals according to your project's timing budget.
+  </Accordion>
+
+  <Accordion title="safeIo">
+    Monitors configuration registers of safety-relevant IOs. Provides methods to enter and leave a safe state for IO pins.
+  </Accordion>
+
+  <Accordion title="safeMonitor">
+    A collection of templated classes that formalize a safety condition, its periodic check, and the reporting event when the condition is not met. The `Trigger`, `Value`, `Register`, `Sequence`, and `Watchdog` monitor types cover the most common patterns.
+  </Accordion>
+
+  <Accordion title="safeUtils">
+    Helper classes including the declaration for the logger component used by safety modules.
+  </Accordion>
+</AccordionGroup>
+
+## Using safeMonitor
+
+`safeMonitor` is the generic safety library located at `libs/safety/safeMonitor/`. Its `module.spec` declares `safety: True`, marking it as ASIL-capable. It provides templates parameterized over a handler, an event type, a mutex type, and a context type.
+
+The `Trigger` monitor is the simplest form: it immediately calls a handler with a configured event when triggered.
+
+```cpp
+// From libs/safety/safeMonitor/include/safeMonitor/Trigger.h
+template<
+    typename Handler,
+    typename Event,
+    typename ScopedMutex = DefaultMutex,
+    typename Context     = DefaultContext>
+class Trigger
+{
+public:
+    constexpr Trigger(Handler& handler, Event const& event);
+
+    // Calls handler.handle(event) from the calling context.
+    void trigger(Context const& context = DEFAULT_CONTEXT);
+
+    Context const& getContext() const;
+};
+```
+
+Instantiate a monitor, then call `trigger()` when the condition is violated:
+
+```cpp
+// Pseudocode based on the watchdog startup check in ReferenceApp
+watchdogStartupCheckMonitor.trigger(); // → safeSupervisor logs error and resets
+```
+
+## Watchdog startup test
+
+Before using the watchdog in application code, the ReferenceApp verifies that it is functioning correctly via the watchdog fast-test. This test deliberately resets the system twice — if you observe two watchdog resets shortly after reaching `main()` on S32K148, this is expected behavior.
+
+```cpp
+// Pseudocode from the S32K148 main function
+enterLimpHome();
+bool const testResult = executeFastTest(timeout_delay);
+if (testResult)
+{
+    // test is successful, so logs the test success message and leaves the limp home mode
+    leaveLimpHome();
+}
+else
+{
+    // triggers the watchdog startup check monitor which causes the reset
+    watchdogStartupCheckMonitor.trigger();
+}
+```
+
+Choose the watchdog timeout and service interval according to your project requirements. The ReferenceApp uses a 250 ms timeout and services the watchdog every 80 ms. Disable the watchdog during shutdown of the safety task if your design requires it.
+
+## Memory Protection Unit
+
+Safety-relevant initialized data is mapped to `.mpu_data` / `.mpu_rodata` linker sections; uninitialized safety data goes to `.mpu_bss`. The linkerscript asserts that `.mpu_data` and `.mpu_rodata` are empty — all MPU-related global variables must live in `.mpu_bss` and be explicitly initialized after the MPU is enabled.
+
+The MPU divides memory into regions. The protected RAM and safety task stack regions are always readable and writable, but write access is restricted:
+
+- **Protected RAM**: writable only from the safety context
+- **Safety task stack**: not writable when an ISR interrupts the safety context
+
+ISRs are wrapped with pre- and post-ISR hooks that revoke and restore write access to the protected regions, ensuring that ISR code cannot corrupt safety-critical memory.
+
+<Warning>
+  Any data written to MPU-protected sections before the MPU is initialized is unreliable. Always initialize safety application state *after* `mpuInit()` completes.
+</Warning>
+
+## ROM check
+
+The ROM check performs a single runtime CRC calculation over memory regions that contain safety-relevant data or code. It is initialized from `SafetyManager` and runs during system idle time to minimize impact on startup latency and runtime performance. This approach avoids blocking startup while still verifying code integrity on a running system.
+
+## IO monitoring
+
+Input values cannot be validated without application context — only your code knows which values are valid for a given system state. On a generic level, OpenBSW supports monitoring IO configuration registers. The recommended approach:
+
+1. Lock configuration registers at startup.
+2. Read them back once to confirm the correct configuration was locked.
+3. Cyclically re-check any registers that cannot be locked.
+
+## SafetyManager integration
+
+`SafetyManager` is the central entry point for all safety application logic. Centralize all `init()` and cyclic calls in `SafetyManager`. It is called from the dedicated safety task, which has a fixed priority separate from the application tasks.
+
+## Platform support
+
+The generic modules (`libs/safety/`) run on any platform. The MPU, ECC, and watchdog implementations in the ReferenceApp are specific to the S32K1XX platform. When targeting a different MCU, replace the platform-specific layer while reusing the generic modules unchanged.
+
+## Future additions
+
+The following capabilities are planned:
+
+- **No-init RAM**: a memory region preserved across resets, allowing error events to survive a software reset and be written to non-volatile memory after reboot. Current error handling logs and resets; this will be replaced by no-init RAM writes.
+- **MPU startup test**: a self-test for the MPU itself, dependent on no-init RAM being available.

@@ -1,0 +1,221 @@
+---
+title: "Eclipse OpenBSW: Async Contexts and Task Scheduling"
+description: "Understand how the async module provides typed task contexts, the IRunnable interface, and how asyncFreeRtos maps contexts to FreeRTOS tasks."
+---
+
+Automotive embedded software must run different workloads — CAN frame processing, UDS diagnostics, background monitoring — in isolated, deterministic execution contexts without coupling application code to a specific RTOS. The `async` module in Eclipse OpenBSW provides a thin, portable abstraction over OS task primitives, letting application code schedule work against named contexts rather than RTOS handles, and the `asyncFreeRtos` binding wires those contexts to actual FreeRTOS tasks at link time.
+
+## What the async module provides
+
+The module is defined in `libs/bsw/async/include/async/Async.h` and declares three non-blocking functions:
+
+```cpp
+namespace async
+{
+// Execute runnable immediately in the given context
+void execute(ContextType context, RunnableType& runnable);
+
+// Execute runnable once after a delay
+void schedule(
+    ContextType context,
+    RunnableType& runnable,
+    TimeoutType& timeout,
+    uint32_t delay,
+    TimeUnitType unit);
+
+// Execute runnable repeatedly at a fixed rate
+void scheduleAtFixedRate(
+    ContextType context,
+    RunnableType& runnable,
+    TimeoutType& timeout,
+    uint32_t period,
+    TimeUnitType unit);
+}
+```
+
+All three are non-blocking: they enqueue the runnable and return immediately. The concrete implementation (FreeRTOS, ThreadX, or a test mock) delivers the runnable to the target context's message queue.
+
+## Key types
+
+### ContextType
+
+`async::ContextType` is a `uint8_t` that identifies an execution context. All runnables scheduled to the same context execute sequentially, so no mutex is needed to protect context-local state. The special value `CONTEXT_INVALID` (`0xFF`) marks an absent context.
+
+### RunnableType / IRunnable
+
+`async::RunnableType` is an alias for `async::IRunnable`, defined in `libs/bsw/asyncImpl/include/async/IRunnable.h`:
+
+```cpp
+namespace async
+{
+class IRunnable : public QueueNode<IRunnable>
+{
+public:
+    virtual void execute() = 0;
+
+protected:
+    IRunnable& operator=(IRunnable const&) = default;
+};
+}
+```
+
+Any class that overrides `execute()` can be scheduled. System classes such as `DemoSystem` and `RuntimeSystem` inherit privately from `async::IRunnable` so their internal cyclic logic stays encapsulated:
+
+```cpp
+// executables/referenceApp/application/include/systems/DemoSystem.h
+class DemoSystem
+: public ::lifecycle::AsyncLifecycleComponent
+, private ::async::IRunnable           // <-- the runnable side
+{
+    void execute() override;           // called by async when scheduled
+    ::async::TimeoutType _timeout;     // storage for scheduled callbacks
+};
+```
+
+### TimeoutType
+
+`async::TimeoutType` carries the scheduling metadata required by `schedule()` and `scheduleAtFixedRate()`. Each pending scheduled call needs its own `TimeoutType` instance. Cancel a pending call with `timeout.cancel()`.
+
+### TimeUnitType
+
+`async::TimeUnitType` is an alias for `TimeUnit::Type`, which provides:
+
+```cpp
+TimeUnit::MICROSECONDS   // 1
+TimeUnit::MILLISECONDS   // 1000
+TimeUnit::SECONDS        // 1000000
+```
+
+## Using async::execute()
+
+The simplest usage — posting a runnable to another context:
+
+```cpp
+#include <async/Async.h>
+
+class RunnableImpl : public ::async::IRunnable
+{
+public:
+    void execute() override
+    {
+        // runs inside TASK_DEMO's FreeRTOS task
+    }
+};
+
+static RunnableImpl runnable;
+
+void postToDemo()
+{
+    ::async::execute(TASK_DEMO, runnable);
+}
+```
+
+To schedule once after one second:
+
+```cpp
+static ::async::TimeoutType timeout;
+
+::async::schedule(TASK_DEMO, runnable, timeout, 1, ::async::TimeUnit::SECONDS);
+```
+
+To run periodically every 50 ms:
+
+```cpp
+::async::scheduleAtFixedRate(TASK_CAN, runnable, timeout, 50, ::async::TimeUnit::MILLISECONDS);
+```
+
+## Task contexts in the reference application
+
+Task context identifiers are defined as an enum in `executables/referenceApp/asyncCoreConfiguration/include/async/Config.h`:
+
+```cpp
+enum
+{
+    // TASK_IDLE = 0  (implicit, managed by FreeRtosAdapter)
+    TASK_BACKGROUND = 1,
+    TASK_BSP,
+    TASK_UDS,
+    TASK_DEMO,
+    TASK_ETHERNET,
+    TASK_CAN,
+    TASK_SYSADMIN,
+    TASK_SAFETY,
+    // TASK_TIMER     (implicit, equal to ASYNC_CONFIG_TASK_COUNT)
+    ASYNC_CONFIG_TASK_COUNT,
+};
+```
+
+Each named constant is the `ContextType` value passed to `async::execute()` and friends. The `LifecycleManager` uses `TASK_SYSADMIN` as its own transition context.
+
+Concrete task objects are created in `executables/referenceApp/application/src/app/app.cpp` using the `FreeRtosAdapter` template helpers:
+
+```cpp
+using CanTask      = AsyncAdapter::Task<TASK_CAN,      1024 * 2>;
+using DemoTask     = AsyncAdapter::Task<TASK_DEMO,     1024 * 2>;
+using UdsTask      = AsyncAdapter::Task<TASK_UDS,      1024 * 2>;
+using SysadminTask = AsyncAdapter::Task<TASK_SYSADMIN, 1024 * 2>;
+using BackgroundTask = AsyncAdapter::Task<TASK_BACKGROUND, 1024 * 2>;
+using SafetyTask   = AsyncAdapter::TaskStack<TASK_SAFETY>; // pre-allocated stack
+
+CanTask      canTask{"can"};
+DemoTask     demoTask{"demo"};
+UdsTask      udsTask{"uds"};
+SysadminTask sysadminTask{"sysadmin"};
+```
+
+The string name passed to each task constructor is the name visible in `stats cpu` output and in a FreeRTOS-aware debugger.
+
+## How asyncFreeRtos maps contexts to FreeRTOS tasks
+
+`libs/bsw/asyncFreeRtos/include/async/FreeRtosAdapter.h` provides the `FreeRtosAdapter<Binding>` template that implements all `async::` functions against FreeRTOS primitives.
+
+```
+async::execute(TASK_CAN, runnable)
+        │
+        ▼
+FreeRtosAdapter::execute(context, runnable)
+        │
+        ▼
+_taskContexts[TASK_CAN].execute(runnable)   // TaskContext posts to FreeRTOS queue
+        │
+        ▼
+FreeRTOS task "can" picks up runnable and calls runnable.execute()
+```
+
+The `AsyncBinding` struct in `executables/referenceApp/asyncBinding/include/async/AsyncBinding.h` selects the right adapter at compile time:
+
+```cpp
+struct AsyncBinding : public Config
+{
+#if defined(SUPPORT_FREERTOS)
+    using AdapterType = FreeRtosAdapter<AsyncBinding>;
+#elif defined(SUPPORT_THREADX)
+    using AdapterType = ThreadXAdapter<AsyncBinding>;
+#endif
+};
+```
+
+This is the portability seam: to target a different RTOS you replace `AdapterType` without touching any system or lifecycle code.
+
+## Why this abstraction exists
+
+<Tabs>
+  <Tab title="Portability">
+    Application code never calls FreeRTOS APIs directly. Replacing the underlying RTOS requires only a new `AdapterType` in `AsyncBinding` — all system classes, lifecycle components, and library modules remain untouched.
+  </Tab>
+  <Tab title="Testability">
+    Unit tests use `AsyncMock` or `TestContext` from `libs/bsw/asyncFreeRtos/mock/gmock/` instead of a real scheduler. Transitions and scheduled callbacks can be triggered manually, making component tests deterministic without running an RTOS.
+  </Tab>
+  <Tab title="Context safety">
+    Because all work within a context executes serially, data owned by a system class never needs a mutex as long as all accessors are scheduled in the same context. The CAN stack, for example, owns its data exclusively in `TASK_CAN`.
+  </Tab>
+</Tabs>
+
+<CardGroup cols={2}>
+  <Card title="Lifecycle management" icon="layers-2" href="/concepts/lifecycle">
+    See how async contexts are assigned to lifecycle components at run levels.
+  </Card>
+  <Card title="Console commands" icon="terminal" href="/concepts/console-commands">
+    The console uses the idle task context to process incoming commands.
+  </Card>
+</CardGroup>

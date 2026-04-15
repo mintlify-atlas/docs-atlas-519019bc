@@ -1,0 +1,365 @@
+---
+title: "CAN Bus Communication in Eclipse OpenBSW SDK"
+description: "AbstractCANTransceiver, CANFrame, and ICANFrameListener in OpenBSW. SocketCAN on POSIX, hardware CAN on S32K148, frame filters, and demo listener pattern."
+---
+
+Eclipse OpenBSW models CAN bus communication through a hardware-independent C++ abstraction layer. The same application code runs on both POSIX (Linux with virtual CAN) and the NXP S32K148 evaluation board with physical CAN hardware, because both targets provide a concrete implementation of the `AbstractCANTransceiver` interface. This page explains the core types, the `CanSystem` lifecycle component, filter setup, and walks through the `CanDemoListener` example that ships with the reference application.
+
+## Core abstractions
+
+### `ICanTransceiver` and `AbstractCANTransceiver`
+
+`ICanTransceiver` (defined in `libs/bsw/cpp2can/include/can/transceiver/ICanTransceiver.h`) is the pure interface that all CAN driver implementations must satisfy. `AbstractCANTransceiver` provides the hardware-independent base implementation on top of it, managing listener lists, filters, and transceiver state.
+
+The transceiver state machine follows these transitions:
+
+| Current state | Method called | Next state |
+|---|---|---|
+| `CLOSED` | `init()` | `INITIALIZED` |
+| `INITIALIZED` | `open()` | `OPEN` |
+| `OPEN` | `close()` | `CLOSED` |
+| `OPEN` | `mute()` | `MUTED` |
+| `MUTED` | `unmute()` | `OPEN` |
+
+Key methods on `ICanTransceiver`:
+
+```cpp
+// libs/bsw/cpp2can/include/can/transceiver/ICanTransceiver.h
+
+class ICanTransceiver
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        CAN_ERR_OK,
+        CAN_ERR_TX_FAIL,
+        CAN_ERR_TX_HW_QUEUE_FULL,
+        CAN_ERR_TX_OFFLINE,
+        CAN_ERR_ILLEGAL_STATE,
+        CAN_ERR_NO_MORE_LISTENERS_POSSIBLE,
+        CAN_ERR_UNSUPPORTED_BAUDRATE,
+        CAN_ERR_INIT_FAILED
+    };
+
+    virtual ErrorCode init()                           = 0;
+    virtual ErrorCode open()                           = 0;
+    virtual ErrorCode close()                          = 0;
+    virtual ErrorCode mute()                           = 0;
+    virtual ErrorCode unmute()                         = 0;
+    virtual ErrorCode write(CANFrame const& frame)     = 0;
+    virtual void addCANFrameListener(ICANFrameListener& listener)    = 0;
+    virtual void removeCANFrameListener(ICANFrameListener& listener) = 0;
+};
+```
+
+`write()` is non-blocking: it enqueues a frame and returns immediately. If the hardware transmit queue is full it returns `CAN_ERR_TX_HW_QUEUE_FULL`.
+
+### `CANFrame`
+
+`CANFrame` (defined in `libs/bsw/cpp2can/include/can/canframes/CANFrame.h`) represents a single CAN frame. It carries up to 8 bytes of payload for Classic CAN, or 64 bytes when `CPP2CAN_USE_64_BYTE_FRAMES` is defined.
+
+```cpp
+// libs/bsw/cpp2can/include/can/canframes/CANFrame.h
+
+class CANFrame
+{
+public:
+    static uint8_t const MAX_FRAME_LENGTH = 8U; // 64U with CAN-FD
+    static uint32_t const MAX_FRAME_ID          = 0x7FFU;
+    static uint32_t const MAX_FRAME_ID_EXTENDED = 0x1FFFFFFFU;
+
+    // Construct from id, payload buffer, and length
+    CANFrame(uint32_t id, uint8_t const payload[], uint8_t length);
+
+    uint32_t       getId()           const { return _id; }
+    uint8_t const* getPayload()      const { return _payload; }
+    uint8_t        getPayloadLength() const { return _payloadLength; }
+    uint32_t       timestamp()        const { return _timestamp; }
+
+    void setPayload(uint8_t const payload[], uint8_t length);
+    void setPayloadLength(uint8_t length);
+    void setId(uint32_t id);
+};
+```
+
+### `ICANFrameListener`
+
+To receive frames, implement `ICANFrameListener` and register it with a transceiver:
+
+```cpp
+// libs/bsw/cpp2can/include/can/framemgmt/ICANFrameListener.h
+
+class ICANFrameListener : public ::etl::bidirectional_link<0>
+{
+public:
+    // Called by the transceiver for every received frame that passes the filter
+    virtual void frameReceived(CANFrame const& canFrame) = 0;
+
+    // Must return the listener's ID filter
+    virtual IFilter& getFilter() = 0;
+};
+```
+
+Listeners are only notified for frames whose ID matches the listener's filter. You must configure the filter **before** calling `addCANFrameListener()`.
+
+## Platform-specific implementations
+
+<Tabs>
+  <Tab title="POSIX (SocketCAN)">
+    On Linux the reference application uses `::can::SocketCanTransceiver`, which opens a socket on a virtual CAN network interface (`vcan0`). The `CanSystem` for POSIX is defined in `executables/referenceApp/platforms/posix/main/include/systems/CanSystem.h`:
+
+    ```cpp
+    // platforms/posix/main/include/systems/CanSystem.h
+
+    class CanSystem final
+    : public ::can::ICanSystem
+    , public ::lifecycle::AsyncLifecycleComponent
+    {
+    public:
+        explicit CanSystem(::async::ContextType context);
+
+        ::can::ICanTransceiver* getCanTransceiver(uint8_t busId) override;
+
+        void init()     final;
+        void run()      final;
+        void shutdown() final;
+
+    private:
+        ::can::SocketCanTransceiver _canTransceiver;
+    };
+    ```
+
+    The transceiver uses the `vcan0` interface by default. Baudrate is not applicable to virtual CAN, so no bit-timing configuration is needed.
+  </Tab>
+  <Tab title="S32K148 (hardware CAN)">
+    On the NXP S32K148 evaluation board the reference application uses `bios::CanFlex2Transceiver`, which drives the FlexCAN2 peripheral directly. The `CanSystem` for S32K148 is defined in `executables/referenceApp/platforms/s32k148evb/main/include/systems/CanSystem.h`:
+
+    ```cpp
+    // platforms/s32k148evb/main/include/systems/CanSystem.h
+
+    class CanSystem
+    : public ::can::ICanSystem
+    , public ::lifecycle::SingleContextLifecycleComponent
+    {
+    public:
+        CanSystem(::async::ContextType context, StaticBsp& staticBsp);
+
+        void init()     override;
+        void run()      override;
+        void shutdown() override;
+
+        ::can::ICanTransceiver* getCanTransceiver(uint8_t busId) override;
+        void dispatchRxTask();
+
+    private:
+        bios::CanFlex2Transceiver _transceiver0;
+        CanRxRunnable             _canRxRunnable;
+    };
+    ```
+
+    The hardware transceiver on J11 is configured for **500 kbit/s, 88% sample point**. An ISR-based receive path (`call_can_isr_RX`) and transmit interrupt (`call_can_isr_TX`) drive frame delivery.
+  </Tab>
+</Tabs>
+
+## Setting up `vcan0` on Linux
+
+Before you can run the POSIX build with CAN support, you need to bring up a virtual CAN interface. If the interface is missing, the startup log prints:
+
+```
+ERROR: [SocketCanTransceiver] Failed to create socket (node=vcan0, error=-1)
+```
+
+<Steps>
+  <Step title="Load the vcan kernel module and create the interface">
+    ```bash
+    sudo ip link add dev vcan0 type vcan
+    sudo ip link set vcan0 mtu 16
+    sudo ip link set up vcan0
+    ```
+
+    A convenience script at `tools/can/bring-up-vcan0.sh` runs these commands for you.
+
+    <Note>
+      The standard Ubuntu 22.04 release includes SocketCAN support. WSL images do **not** include it by default — a custom kernel with SocketCAN support is required. See the OpenBSW setup guide for WSL details.
+    </Note>
+  </Step>
+  <Step title="Install can-utils">
+    ```bash
+    sudo apt install can-utils
+    ```
+  </Step>
+  <Step title="Monitor traffic with candump">
+    In a second terminal, while the reference app is running:
+
+    ```bash
+    candump vcan0
+    ```
+
+    You should see a periodic frame with ID `0x558` sent by `DemoSystem` every second:
+
+    ```
+    vcan0  558   [4]  00 00 00 00
+    vcan0  558   [4]  00 00 00 01
+    vcan0  558   [4]  00 00 00 02
+    ```
+  </Step>
+  <Step title="Send a test frame with cansend">
+    ```bash
+    cansend vcan0 124#88776655
+    ```
+
+    The application log shows the received frame and the echoed response:
+
+    ```
+    RefApp: CAN: DEBUG: [SocketCanTransceiver] received CAN frame, id=0x124, length=4
+    RefApp: CAN: INFO:  [CanDemoListener] received CAN frame, id=0x124, length=4
+    RefApp: CAN: INFO:  [CanDemoListener] response queued, result = 0
+    RefApp: CAN: INFO:  [CanDemoListener] CAN frame sent, id=0x125, length=4
+    ```
+  </Step>
+</Steps>
+
+## `CanDemoListener`: filtering and responding to frames
+
+`CanDemoListener` (in `executables/referenceApp/application/`) shows how to wire a listener into the CAN stack. It registers for two specific IDs and responds to each received frame by sending a new frame with the same payload and an incremented ID.
+
+### Header
+
+```cpp
+// executables/referenceApp/application/include/app/CanDemoListener.h
+
+class CanDemoListener final
+: public ::can::ICANFrameListener
+, public ::can::IFilteredCANFrameSentListener
+{
+public:
+    CanDemoListener(::can::ICanTransceiver* canTransceiver);
+
+    void run();
+    void shutdown();
+
+    void frameReceived(::can::CANFrame const& frame) final;
+    void canFrameSent(::can::CANFrame const& frame) final;
+    ::can::IFilter& getFilter() final;
+
+private:
+    ::can::BitFieldFilter    _canFilter;
+    ::can::ICanTransceiver*  _canTransceiver;
+};
+```
+
+### Filter setup in `run()`
+
+```cpp
+// executables/referenceApp/application/src/app/CanDemoListener.cpp
+
+void CanDemoListener::run()
+{
+    // Register for exactly these two CAN IDs
+    _canFilter.add(0x123);
+    _canFilter.add(0x124);
+
+    if (_canTransceiver != nullptr)
+    {
+        _canTransceiver->addCANFrameListener(*this);
+        _canTransceiver->addCANFrameSentListener(*this);
+    }
+}
+```
+
+`BitFieldFilter` uses a compact bit field to represent the set of accepted IDs efficiently. Add IDs before registering the listener because the transceiver merges the filter into its own hardware filter on `addCANFrameListener()`.
+
+### Frame reception and response
+
+```cpp
+// executables/referenceApp/application/src/app/CanDemoListener.cpp
+
+void CanDemoListener::frameReceived(::can::CANFrame const& frame)
+{
+    Logger::debug(
+        CAN,
+        "[CanDemoListener] received CAN frame, id=0x%X, length=%d",
+        (int)frame.getId(),
+        (int)frame.getPayloadLength());
+
+    if (_canTransceiver != nullptr)
+    {
+        // Create a new frame with id+1, same payload
+        ::can::CANFrame newFrame(frame.getId() + 1, frame.getPayload(), frame.getPayloadLength());
+        auto result = _canTransceiver->write(newFrame);
+        Logger::debug(CAN, "[CanDemoListener] response queued, result = %d", (int)result);
+    }
+}
+```
+
+When a frame with ID `0x124` arrives, a response frame with ID `0x125` and identical data is queued for transmission. The result code `0` corresponds to `CAN_ERR_OK`.
+
+### Cleanup in `shutdown()`
+
+```cpp
+void CanDemoListener::shutdown()
+{
+    if (_canTransceiver != nullptr)
+    {
+        _canTransceiver->removeCANFrameListener(*this);
+        _canTransceiver->removeCANFrameSentListener(*this);
+    }
+}
+```
+
+Always remove listeners during shutdown to prevent the transceiver from calling into a destroyed object.
+
+## Adding your own CAN listener
+
+<Steps>
+  <Step title="Implement ICANFrameListener">
+    ```cpp
+    #include <can/framemgmt/ICANFrameListener.h>
+    #include <can/filter/BitFieldFilter.h>
+
+    class MyListener final : public ::can::ICANFrameListener
+    {
+    public:
+        ::can::IFilter& getFilter() override { return _filter; }
+
+        void frameReceived(::can::CANFrame const& frame) override
+        {
+            // process frame
+        }
+
+    private:
+        ::can::BitFieldFilter _filter;
+    };
+    ```
+  </Step>
+  <Step title="Add filter IDs before registering">
+    ```cpp
+    _myListener._filter.add(0x200);
+    _myListener._filter.add(0x201);
+    ```
+  </Step>
+  <Step title="Register with the transceiver">
+    ```cpp
+    ::can::ICanTransceiver* trx = canSystem.getCanTransceiver(0);
+    trx->addCANFrameListener(_myListener);
+    ```
+  </Step>
+  <Step title="Remove on shutdown">
+    ```cpp
+    trx->removeCANFrameListener(_myListener);
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  Always configure the filter before calling `addCANFrameListener()`. The filter is merged into the transceiver's hardware filter at registration time; changes made afterwards are not guaranteed to take effect.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="UDS over CAN" icon="stethoscope" href="/communication/uds">
+    Learn how DoCAN (ISO 15765-2) and UDS (ISO 14229) are layered on top of the CAN transport.
+  </Card>
+  <Card title="Ethernet communication" icon="network" href="/communication/ethernet">
+    Explore lwIP integration, TCP/UDP sockets, and DoIP for Ethernet-based diagnostics.
+  </Card>
+</CardGroup>

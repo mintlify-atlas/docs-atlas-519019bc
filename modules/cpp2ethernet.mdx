@@ -1,0 +1,327 @@
+---
+title: "cpp2ethernet module — Ethernet socket abstraction API"
+description: "OpenBSW cpp2ethernet module API: AbstractSocket (TCP), AbstractDatagramSocket (UDP), IPAddress, IPEndpoint, and lwipSocket lwIP backend integration."
+---
+
+The `cpp2ethernet` module defines hardware-independent socket abstractions for TCP and UDP communication in embedded automotive software. Application code uses the abstract socket interfaces; the `lwipSocket` library provides concrete implementations backed by the lwIP TCP/IP stack. This separation allows unit tests and platform ports to substitute a different network stack without touching application code.
+
+## IP addressing — `ip/IPAddress.h` and `ip/IPEndpoint.h`
+
+```cpp
+namespace ip
+{
+class IPAddress
+{
+    // Represents an IPv4 or IPv6 address.
+    // Constructed from a 32-bit IPv4 value or from a byte array.
+};
+
+class IPEndpoint
+{
+    // Combines an IPAddress with a port number.
+    // Used as local bind address for sockets.
+};
+} // namespace ip
+```
+
+Both types are value types (copyable and comparable). `ip/to_str.h` provides string conversion helpers for logging.
+
+## TCP — `AbstractSocket`
+
+### `tcp::AbstractSocket` — `tcp/socket/AbstractSocket.h`
+
+The base class for all TCP connection sockets:
+
+```cpp
+namespace tcp
+{
+class AbstractSocket
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        SOCKET_ERR_OK,          // operation succeeded
+        SOCKET_ERR_NOT_OK,      // general failure
+        SOCKET_ERR_NOT_OPEN,    // socket not connected
+        SOCKET_ERR_NO_MORE_BUFFER, // TX buffer exhausted
+        SOCKET_FLUSH            // flush required before more data can be sent
+    };
+
+    using ConnectedDelegate = ::etl::delegate<void(ErrorCode)>;
+
+    // Lifecycle
+    virtual ErrorCode bind(ip::IPAddress const& ipAddr, uint16_t port)              = 0;
+    virtual ErrorCode connect(ip::IPAddress const& ipAddr, uint16_t port,
+                              ConnectedDelegate delegate)                            = 0;
+    virtual ErrorCode close()                                                        = 0;
+    virtual void      abort()                                                        = 0;
+
+    // Data transfer
+    virtual ErrorCode send(::etl::span<uint8_t const> const& data)                  = 0;
+    virtual ErrorCode flush()                                                        = 0;
+    virtual uint8_t   read(uint8_t& byte)                                            = 0;
+    virtual size_t    read(uint8_t* buffer, size_t n)                                = 0;
+    virtual void      discardData()                                                  = 0;
+    virtual size_t    available()                                                     = 0;
+
+    // State
+    virtual bool isClosed()      const                                               = 0;
+    virtual bool isEstablished() const                                               = 0;
+    virtual ip::IPAddress getRemoteIPAddress() const                                 = 0;
+    virtual ip::IPAddress getLocalIPAddress()  const                                 = 0;
+    virtual uint16_t      getRemotePort()      const                                 = 0;
+    virtual uint16_t      getLocalPort()       const                                 = 0;
+
+    // TCP options
+    virtual void disableNagleAlgorithm()                                             = 0;
+    virtual void enableKeepAlive(uint32_t idle,
+                                 uint32_t interval,
+                                 uint32_t probes)                                    = 0;
+    virtual void disableKeepAlive()                                                  = 0;
+
+    // Listener registration
+    void setDataListener(IDataListener* pListener);
+    IDataListener* getDataListener() const;
+    void setSendNotificationListener(IDataSendNotificationListener* pListener);
+    IDataSendNotificationListener* getSendNotificationListener() const;
+};
+} // namespace tcp
+```
+
+### Method reference
+
+| Method | Description |
+|---|---|
+| `bind(ip, port)` | Bind to a local address and port before connecting. |
+| `connect(ip, port, delegate)` | Initiate a TCP connection. `delegate` is called with `SOCKET_ERR_OK` when the connection is established. |
+| `close()` | Send a FIN packet to close the connection gracefully. |
+| `abort()` | Send a RST packet to terminate immediately. |
+| `send(data)` | Copy `data` into the TCP stack's TX buffer. May return `SOCKET_FLUSH` if the buffer is full. |
+| `flush()` | Push buffered data to the stack for immediate transmission. |
+| `read(buf, n)` | Copy up to `n` bytes from the receive buffer. Returns bytes actually read. |
+| `discardData()` | Drop all pending received data without ACKing. |
+| `available()` | Number of bytes that can be written to the TX buffer. |
+| `disableNagleAlgorithm()` | Permanently disable Nagle's algorithm on this socket (reduces latency). |
+| `enableKeepAlive(idle, interval, probes)` | Enable TCP keepalive with the given parameters (milliseconds). |
+
+### `tcp::IDataListener` — `tcp/IDataListener.h`
+
+Register an `IDataListener` on a socket to receive data-available notifications:
+
+```cpp
+namespace tcp
+{
+class IDataListener
+{
+public:
+    virtual void dataReceived(AbstractSocket& socket) = 0;
+    virtual void connectionClosed(AbstractSocket& socket) = 0;
+};
+} // namespace tcp
+```
+
+### `tcp::AbstractServerSocket` — `tcp/socket/AbstractServerSocket.h`
+
+Accepts incoming TCP connections and delivers the resulting sockets to an `ISocketProvidingConnectionListener`. Extend this to implement a TCP server endpoint.
+
+## UDP — `AbstractDatagramSocket`
+
+### `udp::AbstractDatagramSocket` — `udp/socket/AbstractDatagramSocket.h`
+
+The base class for all UDP sockets:
+
+```cpp
+namespace udp
+{
+class AbstractDatagramSocket
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        UDP_SOCKET_OK,
+        UDP_SOCKET_NOT_OK,
+        UDP_SOCKET_NO_DATA_LISTENER
+    };
+
+    // Lifecycle
+    virtual ErrorCode bind(ip::IPAddress const* pIpAddress, uint16_t port) = 0;
+    virtual ErrorCode join(ip::IPAddress const& groupAddr)                 = 0;
+    virtual bool      isBound()    const                                    = 0;
+    virtual void      close()                                               = 0;
+    virtual bool      isClosed()   const                                    = 0;
+
+    // Connection (optional — for unicast send-to-known-peer)
+    virtual ErrorCode connect(ip::IPAddress const& address, uint16_t port,
+                              ip::IPAddress* pLocalAddress)                 = 0;
+    virtual void      disconnect()                                          = 0;
+    virtual bool      isConnected() const                                   = 0;
+
+    // Data transfer
+    virtual size_t    read(uint8_t* buffer, size_t n)                       = 0;
+    virtual ErrorCode send(::etl::span<uint8_t const> const& data)          = 0;
+    virtual ErrorCode send(DatagramPacket const& packet)                    = 0;
+
+    // Address/port
+    virtual ip::IPAddress const* getIPAddress()      const                  = 0;
+    virtual ip::IPAddress const* getLocalIPAddress() const                  = 0;
+    virtual uint16_t             getPort()           const                  = 0;
+    virtual uint16_t             getLocalPort()      const                  = 0;
+
+    // Listener registration
+    void setDataListener(IDataListener* pListener);
+    void setDataSentListener(IDataSentListener* pListener);
+};
+} // namespace udp
+```
+
+### Method reference
+
+| Method | Description |
+|---|---|
+| `bind(ip, port)` | Bind to a local IP address and port. Pass `nullptr` for IP to bind to `INADDR_ANY`. |
+| `join(groupAddr)` | Join a multicast group. |
+| `connect(addr, port, pLocal)` | Associate the socket with a remote endpoint so `send(span)` needs no explicit destination. |
+| `send(data)` | Send a raw byte span to the connected remote peer. |
+| `send(packet)` | Send a `DatagramPacket` that includes destination address and port. |
+| `read(buf, n)` | Read up to `n` bytes from the most recently received datagram. |
+
+### `udp::IDataListener` — `udp/IDataListener.h`
+
+```cpp
+namespace udp
+{
+class IDataListener
+{
+public:
+    virtual void dataReceived(AbstractDatagramSocket& socket) = 0;
+};
+} // namespace udp
+```
+
+### `udp::DatagramPacket` — `udp/DatagramPacket.h`
+
+Bundles a destination endpoint with a payload span for explicit-destination sends:
+
+```cpp
+namespace udp
+{
+class DatagramPacket
+{
+public:
+    ip::IPAddress    getAddress() const;
+    uint16_t         getPort()    const;
+    ::etl::span<uint8_t const> getData() const;
+};
+} // namespace udp
+```
+
+## lwipSocket — lwIP concrete implementations
+
+The `lwipSocket` library provides lwIP-backed implementations of the abstract socket interfaces.
+
+### `tcp::LwipSocket` — `lwipSocket/tcp/LwipSocket.h`
+
+Concrete TCP socket using lwIP's `tcp_pcb`:
+
+```cpp
+namespace tcp
+{
+class LwipSocket : public AbstractSocket
+{
+public:
+    LwipSocket();
+
+    void open(tcp_pcb* handle);    // called by LwipServerSocket on accept
+    void setForceCopy(bool forceCopy);
+
+    // All AbstractSocket methods implemented using lwIP callbacks
+    ErrorCode connect(ip::IPAddress const& ipAddr, uint16_t port,
+                      ConnectedDelegate delegate) override;
+    ErrorCode close()  override;
+    void      abort()  override;
+    ErrorCode flush()  override;
+    uint8_t   read(uint8_t& byte) override;
+    size_t    read(uint8_t* buffer, size_t n) override;
+    ErrorCode send(::etl::span<uint8_t const> const& data) override;
+    size_t    available() override;
+    bool      isClosed()      const override;
+    bool      isEstablished() const override;
+    ErrorCode bind(ip::IPAddress const& ipAddr, uint16_t port) override;
+    void      disableNagleAlgorithm() override;
+    void      enableKeepAlive(uint32_t idle, uint32_t interval,
+                              uint32_t probes) override;
+    void      disableKeepAlive() override;
+};
+} // namespace tcp
+```
+
+`setForceCopy(true)` forces `send()` to copy the data into an lwIP buffer immediately rather than referencing the caller's buffer via a pbuf reference. Use this when the caller's buffer may be modified before lwIP has finished using it.
+
+### `tcp::LwipServerSocket` — `lwipSocket/tcp/LwipServerSocket.h`
+
+Implements `AbstractServerSocket`. On accepting a connection, it calls the registered `ISocketProvidingConnectionListener` with a new `LwipSocket` for the client connection.
+
+### `udp::LwipDatagramSocket` — `lwipSocket/udp/LwipDatagramSocket.h`
+
+Concrete UDP socket using lwIP's `udp_pcb`:
+
+```cpp
+namespace udp
+{
+class LwipDatagramSocket : public AbstractDatagramSocket
+{
+public:
+    LwipDatagramSocket();
+
+    ErrorCode bind(ip::IPAddress const* pIpAddress, uint16_t port) override;
+    ErrorCode join(ip::IPAddress const& groupAddr) override;
+    ErrorCode connect(ip::IPAddress const& address, uint16_t port,
+                      ip::IPAddress* pLocalAddress) override;
+    ErrorCode send(::etl::span<uint8_t const> const& data) override;
+    ErrorCode send(DatagramPacket const& packet) override;
+    size_t    read(uint8_t* buffer, size_t n) override;
+    void      close() override;
+    bool      isBound()     const override;
+    bool      isClosed()    const override;
+    bool      isConnected() const override;
+
+    virtual void noChksum(bool value); // disable UDP checksum
+};
+} // namespace udp
+```
+
+`noChksum(true)` disables UDP checksum computation, which is permitted by RFC 768 for applications where the underlying network is reliable (e.g. loopback) or where the application handles its own integrity checking.
+
+## Usage example — UDP echo server
+
+```cpp
+#include <lwipSocket/udp/LwipDatagramSocket.h>
+#include <udp/IDataListener.h>
+
+class UdpEchoServer : public udp::IDataListener
+{
+public:
+    void start(uint16_t port)
+    {
+        _socket.setDataListener(this);
+        _socket.bind(nullptr, port);
+    }
+
+    void dataReceived(udp::AbstractDatagramSocket& socket) override
+    {
+        uint8_t buf[256];
+        size_t n = socket.read(buf, sizeof(buf));
+        if (n > 0)
+        {
+            socket.send(::etl::span<uint8_t const>(buf, n));
+        }
+    }
+
+private:
+    udp::LwipDatagramSocket _socket;
+};
+```
+
+## Network interface configuration
+
+`ip/INetworkInterfaceConfigRegistry.h` and `ip/NetworkInterfaceConfig.h` define the interface for registering network interface configuration (IP address, netmask, gateway) with the lwIP network stack. `lwipSocket/netif/LwipNetworkInterface.h` provides the lwIP-specific implementation.

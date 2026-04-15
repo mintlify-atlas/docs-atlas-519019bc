@@ -1,0 +1,310 @@
+---
+title: "uds module — ISO 14229 diagnostic services API reference"
+description: "OpenBSW UDS module API: AbstractDiagJob, DiagDispatcher, DiagReturnCode, session management, DoCAN integration, and implementing a custom UDS service."
+---
+
+The `uds` module implements the ISO 14229 Unified Diagnostic Services stack for automotive ECUs. Application-level diagnostic functionality is modelled as a tree of `AbstractDiagJob` objects. The `DiagDispatcher` sits atop the transport layer, receives fully assembled `TransportMessage` payloads, and routes each request down the job tree to find the responsible handler.
+
+## Architecture
+
+```
+DiagDispatcher  ←── ITransportMessageListener
+       │
+  DiagJobRoot
+       ├── Service 0x22 (ReadDataByIdentifier)
+       │       ├── DataIdentifierJob 0xF190 (VIN)
+       │       └── DataIdentifierJob 0xF18C (ECU serial)
+       ├── Service 0x2E (WriteDataByIdentifier)
+       └── Service 0x10 (DiagnosticSessionControl)
+```
+
+Every node in the tree implements `AbstractDiagJob`. A parent node matches the prefix bytes of the request and delegates the remainder to child nodes.
+
+## `AbstractDiagJob` — `uds/base/AbstractDiagJob.h`
+
+The common base class for all diagnostic handlers.
+
+```cpp
+namespace uds
+{
+class AbstractDiagJob : public ::etl::uncopyable
+{
+public:
+    static uint8_t const EMPTY_REQUEST            = 0U;
+    static uint8_t const EMPTY_RESPONSE           = 0U;
+    static uint8_t const VARIABLE_REQUEST_LENGTH  = 0xFFU;
+    static uint8_t const VARIABLE_RESPONSE_LENGTH = 0xFFU;
+
+    enum ErrorCode { JOB_ADDED, JOB_NOT_ADDED };
+    enum ResponseSendResult { RESPONSE_SENT, RESPONSE_SEND_FAILED };
+
+    // Constructor for fixed-length requests/responses
+    AbstractDiagJob(
+        uint8_t const* implementedRequest,
+        uint8_t requestLength,
+        uint8_t prefixLength,
+        DiagSessionMask sessionMask = DiagSession::ALL_SESSIONS());
+
+    // Constructor for variable-length requests/responses
+    AbstractDiagJob(
+        uint8_t const* implementedRequest,
+        uint8_t requestLength,
+        uint8_t prefixLength,
+        uint8_t requestPayloadLength,
+        uint8_t responseLength,
+        DiagSessionMask sessionMask = DiagSession::ALL_SESSIONS());
+
+    // Tree management
+    ErrorCode addAbstractDiagJob(AbstractDiagJob& job);
+    void      removeAbstractDiagJob(AbstractDiagJob& job);
+
+    // Dispatch
+    DiagReturnCode::Type execute(
+        IncomingDiagConnection& connection,
+        uint8_t const request[],
+        uint16_t requestLength);
+
+    // Called when the response has been sent
+    virtual void responseSent(
+        IncomingDiagConnection& connection,
+        ResponseSendResult result);
+
+    static void setDefaultDiagSessionManager(IDiagSessionManager& sessionManager);
+
+protected:
+    virtual DiagReturnCode::Type verify(
+        uint8_t const request[], uint16_t requestLength) = 0;
+
+    virtual DiagReturnCode::Type process(
+        IncomingDiagConnection& connection,
+        uint8_t const* request,
+        uint16_t requestLength);
+
+    void transitionDone();
+    void enableSuppressPositiveResponse(bool set = true);
+};
+} // namespace uds
+```
+
+### Constructor parameters
+
+| Parameter | Description |
+|---|---|
+| `implementedRequest` | Byte array of the full request this job implements (e.g. `{0x22, 0xF1, 0x90}` for ReadVIN). |
+| `requestLength` | Total length of `implementedRequest`. |
+| `prefixLength` | How many bytes are handled by a parent job. For a leaf with full request `{0x22,0xF1,0x90}` and parent covering `0x22`, `prefixLength` is 1. |
+| `requestPayloadLength` | Expected payload bytes after the prefix. Pass `VARIABLE_REQUEST_LENGTH` for variable-length requests. |
+| `responseLength` | Number of response bytes. Pass `VARIABLE_RESPONSE_LENGTH` for variable-length responses. |
+| `sessionMask` | Bitmask of `DiagSession` types in which this job is active. Default: all sessions. |
+
+### Virtual methods to implement
+
+| Method | Required | Description |
+|---|---|---|
+| `verify(request, length)` | Yes | Inspect the request bytes. Return `DiagReturnCode::OK` to accept, `NOT_RESPONSIBLE` to reject, or an ISO error code to send a negative response. |
+| `process(connection, request, length)` | Leaf nodes only | Perform the diagnostic action and queue a positive or negative response via `connection`. |
+| `responseSent(connection, result)` | Optional | Called when the response transmission completes. Default: terminates the connection. Override to send a follow-up response. |
+
+## `DiagReturnCode` — `uds/DiagReturnCode.h`
+
+```cpp
+namespace uds
+{
+class DiagReturnCode
+{
+public:
+    static uint8_t const NEGATIVE_RESPONSE_IDENTIFIER = 0x7FU;
+    static uint8_t const POSITIVE_RESPONSE_OFFSET     = 0x40U;
+
+    enum Type
+    {
+        ISO_GENERAL_REJECT                   = 0x10,
+        ISO_SERVICE_NOT_SUPPORTED            = 0x11,
+        ISO_SUBFUNCTION_NOT_SUPPORTED        = 0x12,
+        ISO_INVALID_FORMAT                   = 0x13,
+        ISO_BUSY_REPEAT_REQUEST              = 0x21,
+        ISO_CONDITIONS_NOT_CORRECT           = 0x22,
+        ISO_REQUEST_SEQUENCE_ERROR           = 0x24,
+        ISO_REQUEST_OUT_OF_RANGE             = 0x31,
+        ISO_SECURITY_ACCESS_DENIED           = 0x33,
+        ISO_RESPONSE_PENDING                 = 0x78,
+        ISO_SERVICE_NOT_SUPPORTED_IN_ACTIVE_SESSION = 0x7F,
+        NOT_RESPONSIBLE                      = 0xFE,  // pass to next sibling
+        OK                                   = 0xFF   // accepted, response follows
+    };
+};
+} // namespace uds
+```
+
+Returning any value other than `NOT_RESPONSIBLE` from `verify()` claims the request; no other sibling job is consulted.
+
+## Implementing a UDS service — complete example
+
+```cpp
+// ReadVIN.h
+#include <uds/base/AbstractDiagJob.h>
+#include <uds/connection/IncomingDiagConnection.h>
+#include <uds/connection/PositiveResponse.h>
+
+class ReadVIN : public uds::AbstractDiagJob
+{
+    static uint8_t const REQUEST[]    = {0x22, 0xF1, 0x90};
+    static uint8_t const PREFIX_LEN   = 1U;   // 0x22 handled by ReadDataByIdentifier parent
+    static uint8_t const REQ_PAY_LEN  = 2U;   // 0xF1, 0x90
+    static uint8_t const RESP_LEN     = 17U;  // 17-byte VIN
+
+public:
+    ReadVIN()
+    : AbstractDiagJob(
+        REQUEST,
+        sizeof(REQUEST),
+        PREFIX_LEN,
+        REQ_PAY_LEN,
+        RESP_LEN,
+        uds::DiagSession::ALL_SESSIONS()) {}
+
+protected:
+    uds::DiagReturnCode::Type verify(
+        uint8_t const request[], uint16_t length) override
+    {
+        if (length < sizeof(REQUEST))
+        {
+            return uds::DiagReturnCode::ISO_INVALID_FORMAT;
+        }
+        // compare(request, REQUEST, sizeof(REQUEST)) already done by parent
+        return uds::DiagReturnCode::OK;
+    }
+
+    uds::DiagReturnCode::Type process(
+        uds::IncomingDiagConnection& conn,
+        uint8_t const*, uint16_t) override
+    {
+        uds::PositiveResponse& resp = conn.releaseRequestGetResponse();
+        uint8_t* buf = resp.getPayload();
+        // fill buf[0..16] with 17-byte VIN
+        (void)memcpy(buf, getVin(), 17U);
+        resp.setPayloadLength(17U);
+        conn.sendPositiveResponse();
+        return uds::DiagReturnCode::OK;
+    }
+};
+```
+
+## `DiagDispatcher` — `uds/DiagDispatcher.h`
+
+`DiagDispatcher` is the glue between the transport layer and the job tree. It extends `AbstractTransportLayer` (so it participates in the lifecycle as a transport layer) and also implements `ITransportMessageProcessedListener`.
+
+```cpp
+namespace uds
+{
+class DiagDispatcher
+: public IDiagDispatcher
+, public transport::AbstractTransportLayer
+, public transport::ITransportMessageProcessedListener
+{
+public:
+    DiagDispatcher(
+        ::etl::ipool& incomingDiagConnectionPool,
+        ::etl::iqueue<TransportJob>& sendJobQueue,
+        DiagnosisConfiguration& configuration,
+        IDiagSessionManager& sessionManager,
+        DiagJobRoot& jobRoot);
+
+    AbstractTransportLayer::ErrorCode init() override;
+    bool shutdown(ShutdownDelegate delegate) override;
+
+    transport::AbstractTransportLayer::ErrorCode send(
+        transport::TransportMessage& transportMessage,
+        transport::ITransportMessageProcessedListener* pNotificationListener) override;
+
+    void processQueue();
+    void shutdownIncomingConnections(::etl::delegate<void()> delegate);
+};
+} // namespace uds
+```
+
+### Key constructor parameters
+
+| Parameter | Description |
+|---|---|
+| `incomingDiagConnectionPool` | Fixed-size pool of `IncomingDiagConnection` objects. |
+| `sendJobQueue` | Queue for outgoing `TransportJob` items pending transmission. |
+| `configuration` | Timing and addressing configuration (`DiagnosisConfiguration`). |
+| `sessionManager` | Manages the active UDS session (default/extended/programming). |
+| `jobRoot` | Root of the `AbstractDiagJob` tree. |
+
+## Session management
+
+The active session is tracked by an `IDiagSessionManager`. Built-in session types:
+
+- `ApplicationDefaultSession` (0x01)
+- `ApplicationExtendedSession` (0x03)
+- `ProgrammingSession` (0x02)
+
+Set the session manager before wiring up jobs:
+
+```cpp
+AbstractDiagJob::setDefaultDiagSessionManager(mySessionManager);
+```
+
+Restrict a job to specific sessions using `DiagSession::DiagSessionMask`:
+
+```cpp
+// Active only in programming session
+myJob = SomeJob(/* ... */, uds::DiagSession::PROGRAMMING_SESSION_MASK);
+```
+
+## DoCAN integration — `docan` module
+
+The `docan` module provides `DoCanTransportLayer`, an `AbstractTransportLayer` implementation that segments and reassembles ISO 15765-2 (CAN transport protocol) frames over CAN.
+
+```
+AbstractCANTransceiver (cpp2can)
+         │  CANFrame
+         ▼
+DoCanPhysicalCanTransceiver
+         │  ISO 15765-2 frames (SF, FF, CF, FC)
+         ▼
+DoCanTransportLayer           ← AbstractTransportLayer
+         │  TransportMessage
+         ▼
+DiagDispatcher (uds)
+```
+
+Wire them together by assigning the DoCAN layer's `fProvidingListenerHelper`:
+
+```cpp
+docanTransportLayer.fProvidingListenerHelper.fpMessageProvider = &diagDispatcher;
+docanTransportLayer.fProvidingListenerHelper.fpMessageListener = &diagDispatcher;
+diagDispatcher.fProvidingListenerHelper.fpMessageProvider = &transportMessagePool;
+diagDispatcher.fProvidingListenerHelper.fpMessageListener = &docanTransportLayer;
+
+docanTransportLayer.init();
+diagDispatcher.init();
+```
+
+## Built-in job types
+
+The `uds/jobs/` directory provides ready-made implementations for common patterns:
+
+| Class | Description |
+|---|---|
+| `DataIdentifierJob` | Base for `0x22` / `0x2E` sub-jobs with a fixed DID. |
+| `ReadIdentifierFromMemory` | Reads a fixed memory region and returns it as the response payload. |
+| `ReadIdentifierFromSliceRef` | Reads from an `etl::span` reference. |
+| `WriteIdentifierToMemory` | Writes the request payload to a fixed memory region. |
+| `RoutineControlJob` | Base for `0x31` routine control sub-jobs. |
+
+## Built-in service nodes
+
+| Class | SID | Description |
+|---|---|---|
+| `DiagnosticSessionControl` | `0x10` | Session switching. |
+| `ECUReset` | `0x11` | Hard reset, soft reset, power-down. |
+| `SecurityAccess` | `0x27` | Seed/key authentication. |
+| `ReadDataByIdentifier` | `0x22` | Reads one or more DIDs. |
+| `WriteDataByIdentifier` | `0x2E` | Writes a DID. |
+| `RoutineControl` | `0x31` | Start/stop/request results for routines. |
+| `TesterPresent` | `0x3E` | Keeps the session alive. |
+| `CommunicationControl` | `0x28` | Enable/disable communication. |
+| `ControlDTCSetting` | `0x85` | Enable/disable DTC storage. |

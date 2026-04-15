@@ -1,0 +1,70 @@
+---
+title: "Eclipse OpenBSW: Open-Source C++ Automotive BSW SDK"
+description: "Eclipse OpenBSW is an open-source C++ automotive BSW SDK. Explore its architecture, BSW modules, POSIX and S32K148 platform support, and key features."
+---
+
+Eclipse OpenBSW is an open-source software development kit for building professional, high-quality automotive embedded software. It provides a complete Basic Software (BSW) stack—implemented in C++17—that runs on both a real automotive microcontroller (the NXP S32K148EVB) and any standard POSIX host such as an Ubuntu desktop or a Windows Subsystem for Linux environment. Because no dedicated hardware is required to get started, engineers, students, and open-source contributors can build and run the full reference application on a laptop within minutes.
+
+## Who is Eclipse OpenBSW for?
+
+Eclipse OpenBSW is designed for a broad range of practitioners working in or learning about automotive software:
+
+- **Embedded systems developers** who write microcontroller firmware and want a production-grade foundation for CAN, UDS, lifecycle management, and more.
+- **Automotive engineers** building or evaluating in-vehicle software components and looking for a reference architecture that follows industry patterns.
+- **Students and researchers** exploring automotive software stacks without needing to purchase hardware first.
+- **Open-source enthusiasts** interested in contributing to or extending a collaborative automotive platform.
+
+## Architecture overview
+
+The stack is layered across three concerns: the platform BSP, the BSW middleware, and the application executable.
+
+```text
+┌─────────────────────────────────────────┐
+│           Reference Application          │
+│  DemoSystem · CanSystem · lifecycle mgr  │
+├─────────────────────────────────────────┤
+│              BSW Middleware              │
+│  async · CAN · UDS · Ethernet · storage  │
+│  logger · lifecycle · transport · timer  │
+├──────────────────┬──────────────────────┤
+│   POSIX platform │  S32K148EVB platform  │
+│  SocketCAN · FS  │  GPIO · ADC · PWM     │
+│  EEPROM · vcan0  │  UART · CAN · Flash   │
+└──────────────────┴──────────────────────┘
+```
+
+The `app_main()` function is the common entry point for the generic application code. Platform-specific startup lives in `executables/referenceApp/platforms/posix/main/src/main.cpp` (POSIX) and `executables/referenceApp/platforms/s32k1xx/main/src/main.cpp` (S32K148EVB). Systems are registered with the `lifecycleManager` at a specific runlevel, giving deterministic bring-up and tear-down ordering.
+
+Unit tests live under `executables/unitTest` and are built via dedicated CMake presets separate from the application presets.
+
+## Key features
+
+| Feature | POSIX | S32K148 |
+|---|---|---|
+| Modular design — include only what you need | Yes | Yes |
+| Application lifecycle management | Yes | Yes |
+| Diagnostic console | Terminal interface | UART |
+| Extensible command framework | Yes | Yes |
+| Per-component diagnostic logging | Yes | Yes |
+| CAN bus communication | SocketCAN (`vcan0`) | Hardware CAN |
+| UDS / DoCAN diagnostics | SocketCAN | Hardware CAN |
+| Sensors and actuators (ADC, PWM, GPIO) | — | Yes |
+| Ethernet (TCP/UDP via lwIP) | Yes | Yes |
+| Persistent storage (EEPROM + Flash) | Yes | Yes |
+
+## Continue reading
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build and run the reference application in under five minutes using Docker.
+  </Card>
+  <Card title="POSIX setup" icon="terminal" href="/getting-started/posix-setup">
+    Full environment setup on Ubuntu or WSL, including unit tests and SocketCAN.
+  </Card>
+  <Card title="S32K148 setup" icon="microchip" href="/getting-started/s32k148-setup">
+    Cross-compile for the NXP S32K148EVB and flash your board.
+  </Card>
+  <Card title="GitHub repository" icon="github" href="https://github.com/eclipse-openbsw/openbsw">
+    Browse the source code, open issues, and contribute on GitHub.
+  </Card>
+</Columns>

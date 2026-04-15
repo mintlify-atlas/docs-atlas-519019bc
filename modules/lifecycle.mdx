@@ -1,0 +1,238 @@
+---
+title: "lifecycle module — component startup and shutdown API"
+description: "OpenBSW lifecycle module API: LifecycleManager, LifecycleComponent, AsyncLifecycleComponent, SingleContextLifecycleComponent, and run-level semantics."
+---
+
+The `lifecycle` module provides ordered, level-based startup and shutdown of software components in an embedded system. Rather than initializing subsystems in ad hoc order inside `main()`, each component registers with a `LifecycleManager` at a numeric run level, and the manager drives all transitions — `init`, `run`, and `shutdown` — in a deterministic sequence.
+
+## Architecture overview
+
+```
+LifecycleManager
+  ├── level 1: CanComponent, LoggerComponent
+  ├── level 2: UdsComponent, StorageComponent
+  └── level 3: ApplicationComponent
+```
+
+Calling `transitionToLevel(3)` initializes and runs every level in ascending order. Calling `transitionToLevel(1)` shuts down levels 3 and 2 in descending order, then stops at level 1. Components that have already been initialized are not re-initialized on subsequent up-transitions.
+
+## `ILifecycleComponent` — `lifecycle/ILifecycleComponent.h`
+
+The low-level interface that `LifecycleManager` drives. Do not implement this directly; use `LifecycleComponent` or one of its subclasses.
+
+```cpp
+namespace lifecycle
+{
+class ILifecycleComponent
+{
+public:
+    struct Transition
+    {
+        enum class Type : uint8_t
+        {
+            INIT     = 0,
+            RUN      = 1,
+            SHUTDOWN = 2
+        };
+        static size_t const COUNT = 3U;
+    };
+
+    virtual void initCallback(ILifecycleComponentCallback& callback)               = 0;
+    virtual ::async::ContextType getTransitionContext(Transition::Type transition)  = 0;
+    virtual void startTransition(Transition::Type transition)                      = 0;
+};
+} // namespace lifecycle
+```
+
+## `LifecycleComponent` — `lifecycle/LifecycleComponent.h`
+
+The primary base class for implementing a lifecycle component. Subclasses must implement three pure-virtual hooks:
+
+```cpp
+namespace lifecycle
+{
+class LifecycleComponent : public ILifecycleComponent
+{
+public:
+    void initCallback(ILifecycleComponentCallback& callback) override;
+    void startTransition(Transition::Type transition) override;
+
+protected:
+    void transitionDone();  // call when the transition is complete
+
+    virtual void init()     = 0;
+    virtual void run()      = 0;
+    virtual void shutdown() = 0;
+};
+} // namespace lifecycle
+```
+
+| Method | When called | Responsibility |
+|---|---|---|
+| `init()` | Once, when the component's level is first reached on the way up. | One-time hardware or resource setup. |
+| `run()` | Each time the component's level is reached on the way up (after init). | Enable active processing, start timers. |
+| `shutdown()` | When the component's level is left on the way down. | Stop timers, release resources. |
+
+Call `transitionDone()` when the transition is finished. For synchronous implementations this is typically the last line of `init()`, `run()`, or `shutdown()`. For asynchronous work, call it from the completion callback.
+
+## Context variants
+
+Three convenience subclasses handle the common async-context patterns:
+
+### `AsyncLifecycleComponent` — per-transition contexts
+
+Each transition type can run in a different async context:
+
+```cpp
+namespace lifecycle
+{
+class AsyncLifecycleComponent : public LifecycleComponent
+{
+public:
+    ::async::ContextType getTransitionContext(Transition::Type transition) override;
+
+protected:
+    void setTransitionContext(::async::ContextType context);
+    void setTransitionContext(Transition::Type transition, ::async::ContextType context);
+};
+} // namespace lifecycle
+```
+
+Use `setTransitionContext(context)` in the constructor to set the same context for all transitions, or call the two-argument overload to assign different contexts per transition type.
+
+### `SingleContextLifecycleComponent` — one context for all transitions
+
+```cpp
+namespace lifecycle
+{
+class SingleContextLifecycleComponent : public LifecycleComponent
+{
+public:
+    explicit SingleContextLifecycleComponent(::async::ContextType const context);
+
+    ::async::ContextType getTransitionContext(Transition::Type transition) override;
+};
+} // namespace lifecycle
+```
+
+Pass the target context in the constructor. All three transition callbacks run in that context.
+
+### `SimpleLifecycleComponent` — manager's own context
+
+```cpp
+namespace lifecycle
+{
+class SimpleLifecycleComponent : public LifecycleComponent
+{
+public:
+    ::async::ContextType getTransitionContext(Transition::Type transition) override;
+    // Returns CONTEXT_INVALID — manager runs transitions in its own context.
+};
+} // namespace lifecycle
+```
+
+The simplest option. Transitions execute in the `LifecycleManager`'s async context. Suitable for components that do not need their own task.
+
+## `LifecycleManager` — `lifecycle/LifecycleManager.h`
+
+The central coordinator. Instantiate via the `declare::LifecycleManager` template, which fixes static storage capacities at compile time.
+
+```cpp
+namespace lifecycle
+{
+class LifecycleManager : public ILifecycleManager
+{
+public:
+    void addComponent(char const* name, ILifecycleComponent& component, uint8_t level);
+
+    size_t getComponentCount() const;
+    uint8_t getLevelCount() const override;
+
+    void transitionToLevel(uint8_t level) override;
+    void addLifecycleListener(ILifecycleListener& listener) override;
+    void removeLifecycleListener(ILifecycleListener& listener) override;
+};
+
+namespace declare
+{
+template<
+    size_t MAX_NUM_COMPONENTS,
+    size_t MAX_NUM_LEVELS,
+    size_t MAX_NUM_COMPONENTS_PER_LEVEL>
+class LifecycleManager : public ::lifecycle::LifecycleManager
+{
+public:
+    LifecycleManager(
+        ::async::ContextType transitionContext,
+        GetTimestampType getTimestamp);
+};
+} // namespace declare
+} // namespace lifecycle
+```
+
+### `declare::LifecycleManager` template parameters
+
+| Parameter | Meaning |
+|---|---|
+| `MAX_NUM_COMPONENTS` | Total number of components that can be registered. |
+| `MAX_NUM_LEVELS` | Maximum run-level number (must be ≥ the highest level used). |
+| `MAX_NUM_COMPONENTS_PER_LEVEL` | Maximum number of components that may share one level and transition in parallel. |
+
+### Key methods
+
+| Method | Description |
+|---|---|
+| `addComponent(name, component, level)` | Register `component` at `level`. Must be called before any transition. |
+| `transitionToLevel(level)` | Drive all components to the target level. Ascending: init then run each level in order. Descending: shutdown each level in reverse order. |
+| `addLifecycleListener(listener)` | Receive notification callbacks when transitions complete. |
+| `removeLifecycleListener(listener)` | Deregister a previously added listener. |
+
+## Complete usage example
+
+```cpp
+#include <lifecycle/LifecycleManager.h>
+#include <lifecycle/SimpleLifecycleComponent.h>
+
+// A component that does not need its own async context
+class CanDriver : public lifecycle::SimpleLifecycleComponent
+{
+protected:
+    void init() override
+    {
+        // initialize CAN hardware
+        transitionDone();
+    }
+
+    void run() override
+    {
+        // enable CAN interrupt
+        transitionDone();
+    }
+
+    void shutdown() override
+    {
+        // disable CAN interrupt
+        transitionDone();
+    }
+};
+
+// Statically sized manager: 4 components, 3 levels, 2 parallel transitions
+static lifecycle::declare::LifecycleManager<4, 3, 2> lifecycleManager(
+    myAsyncContext, getTimestampMs);
+
+static CanDriver canDriver;
+
+void systemInit()
+{
+    lifecycleManager.addComponent("CanDriver", canDriver, 1);
+    // add more components at levels 1, 2, 3 …
+    lifecycleManager.transitionToLevel(3); // bring everything up
+}
+```
+
+## Run-level semantics
+
+- Components at the **same level** have their transitions triggered concurrently. The manager waits for all `transitionDone()` callbacks at a level before moving to the next.
+- A component is initialized **at most once**, even if the manager cycles down and back up through its level.
+- Calling `transitionToLevel()` while a transition is already in progress is queued; the new target takes effect when the current transition completes.
+- The `ComponentInfo` struct exposes `_transitionTimes[]` for each of the three transition types, populated by the manager for diagnostic purposes.

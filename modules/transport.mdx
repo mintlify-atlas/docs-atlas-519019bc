@@ -1,0 +1,245 @@
+---
+title: "transport module — bus-independent message passing API"
+description: "OpenBSW transport module API: AbstractTransportLayer, TransportMessage, ITransportMessageListener, ITransportMessageProvider, and UDS/DoCAN integration."
+---
+
+The `transport` module defines a bus-agnostic message-passing layer that sits between physical CAN/Ethernet drivers and upper-layer protocols such as UDS. Instead of knowing whether bytes arrive over CAN, DoIP, or any other medium, higher-layer components work exclusively with `TransportMessage` objects received through the `ITransportMessageListener` / `ITransportMessageProvider` interfaces.
+
+## `TransportMessage` — `transport/TransportMessage.h`
+
+A `TransportMessage` is a view over a caller-supplied buffer that adds addressing metadata. It does not own memory; the caller provides a raw `uint8_t[]` via `init()`.
+
+```cpp
+namespace transport
+{
+class TransportMessage
+{
+public:
+    TransportMessage();
+    TransportMessage(uint8_t buffer[], uint32_t bufferLength);
+
+    void init(uint8_t buffer[], uint32_t bufferLength);
+
+    // Addressing
+    uint16_t sourceAddress() const;
+    void     setSourceAddress(uint16_t sourceAddress);
+    uint16_t targetAddress() const;
+    void     setTargetAddress(uint16_t targetId);
+
+    // Payload access
+    uint8_t  serviceId() const;
+    void     setServiceId(uint8_t theServiceId);
+    uint8_t* getPayload();
+    uint8_t const* getPayload() const;
+    uint8_t& operator[](uint16_t pos);
+
+    // Length management
+    uint16_t payloadLength() const;
+    void     setPayloadLength(uint16_t length);
+    uint16_t maxPayloadLength() const;
+    uint16_t validBytes() const;
+    uint16_t missingBytes() const;
+    bool     isComplete() const;
+
+    // Streaming append
+    ErrorCode append(uint8_t const data[], uint16_t length);
+    ErrorCode append(uint8_t data);
+    ErrorCode increaseValidBytes(uint16_t n);
+    void      resetValidBytes();
+
+    // Raw buffer
+    uint8_t*  getBuffer() const;
+    uint32_t  getBufferLength() const;
+
+    static uint16_t const INVALID_ADDRESS = 0xFFFFU;
+};
+} // namespace transport
+```
+
+### Method summary
+
+| Method | Description |
+|---|---|
+| `init(buf, len)` | Attach a raw buffer. Must be called before using any other method. |
+| `sourceAddress()` | Logical source address of the sender. |
+| `targetAddress()` | Logical target address (this node or a broadcast). |
+| `serviceId()` | First byte of the payload (UDS service identifier). |
+| `getPayload()` | Pointer to the payload region (starting at the service ID byte). |
+| `payloadLength()` | Intended total payload length (including service ID). |
+| `validBytes()` | Number of payload bytes written so far. |
+| `isComplete()` | `true` when `validBytes() >= payloadLength()`. |
+| `append(data, len)` | Copy bytes into the payload and advance `validBytes`. |
+
+## `ITransportMessageProvider` — `transport/ITransportMessageProvider.h`
+
+A provider allocates `TransportMessage` buffers from a pool on demand. Each transport layer holds a pointer to a provider.
+
+```cpp
+namespace transport
+{
+class ITransportMessageProvider
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        TPMSG_OK,
+        TPMSG_INVALID_SRC_ADDRESS,
+        TPMSG_INVALID_TGT_ADDRESS,
+        TPMSG_NO_MSG_AVAILABLE,
+        TPMSG_SIZE_TOO_LARGE,
+        TPMSG_NOT_RESPONSIBLE
+    };
+
+    virtual ErrorCode getTransportMessage(
+        uint8_t srcBusId,
+        uint16_t sourceAddress,
+        uint16_t targetAddress,
+        uint16_t size,
+        ::etl::span<uint8_t const> const& peek,
+        TransportMessage*& pTransportMessage) = 0;
+
+    virtual void releaseTransportMessage(TransportMessage& transportMessage) = 0;
+
+    virtual void dump() = 0;
+};
+} // namespace transport
+```
+
+| Error code | Meaning |
+|---|---|
+| `TPMSG_OK` | `pTransportMessage` is set and valid. |
+| `TPMSG_NO_MSG_AVAILABLE` | Pool is exhausted; caller should retry. |
+| `TPMSG_SIZE_TOO_LARGE` | Requested size exceeds pool capacity. |
+| `TPMSG_NOT_RESPONSIBLE` | This provider does not handle this bus/address combination. |
+| `TPMSG_INVALID_SRC_ADDRESS` | Source address is not permitted from this bus ID. |
+| `TPMSG_INVALID_TGT_ADDRESS` | Target address is not valid. |
+
+Call `releaseTransportMessage()` when the message has been fully processed so the buffer is returned to the pool.
+
+## `ITransportMessageListener` — `transport/ITransportMessageListener.h`
+
+Upper-layer components implement this interface to receive completed messages from a transport layer.
+
+```cpp
+namespace transport
+{
+class ITransportMessageListener
+{
+public:
+    enum class ReceiveResult : uint8_t
+    {
+        RECEIVED_NO_ERROR,
+        RECEIVED_ERROR
+    };
+
+    virtual ReceiveResult messageReceived(
+        uint8_t sourceBusId,
+        TransportMessage& transportMessage,
+        ITransportMessageProcessedListener* pNotificationListener) = 0;
+};
+} // namespace transport
+```
+
+| Parameter | Description |
+|---|---|
+| `sourceBusId` | Identifies which bus the message arrived on. |
+| `transportMessage` | The fully assembled message (complete when `isComplete()` returns true). |
+| `pNotificationListener` | Optional callback to invoke once the listener has finished with the message, freeing the buffer. Pass `nullptr` if no notification is needed. |
+
+## `AbstractTransportLayer` — `transport/AbstractTransportLayer.h`
+
+The base class for all concrete transport-layer implementations (DoCAN, DoIP, etc.).
+
+```cpp
+namespace transport
+{
+class AbstractTransportLayer
+{
+public:
+    using ShutdownDelegate = ::etl::delegate<void(AbstractTransportLayer&)>;
+
+    enum class ErrorCode : uint8_t
+    {
+        TP_OK,
+        TP_SEND_FAIL,
+        TP_QUEUE_FULL,
+        TP_MESSAGE_INCOMPLETE,
+        TP_MESSAGE_ALREADY_IN_PROGRESS,
+        TP_GENERAL_ERROR
+    };
+
+    static bool const SYNC_SHUTDOWN_COMPLETE = true;
+
+    explicit AbstractTransportLayer(uint8_t busId);
+
+    virtual ErrorCode init();
+    virtual bool      shutdown(ShutdownDelegate);
+    virtual ErrorCode send(
+        TransportMessage& transportMessage,
+        ITransportMessageProcessedListener* pNotificationListener) = 0;
+
+    uint8_t getBusId() const;
+
+    // Helper struct wiring provider + listener to this layer
+    struct TransportMessageProvidingListenerHelper : public ITransportMessageProvidingListener
+    {
+        ITransportMessageProvider* fpMessageProvider;
+        ITransportMessageListener* fpMessageListener;
+        // ... delegates getTransportMessage, releaseTransportMessage, messageReceived
+    };
+
+    TransportMessageProvidingListenerHelper fProvidingListenerHelper;
+};
+} // namespace transport
+```
+
+### Key methods
+
+| Method | Description |
+|---|---|
+| `init()` | Bring the transport layer into a state ready to send and receive. Returns `TP_OK` on success. |
+| `shutdown(delegate)` | Begin shutdown. Returns `true` if synchronous; if asynchronous, `delegate` is called when done. |
+| `send(msg, listener)` | Enqueue `msg` for transmission. `listener` is notified when the transport layer releases the message. |
+| `getBusId()` | Returns the numeric bus identifier supplied at construction. |
+
+### Wiring provider and listener
+
+Before calling `init()`, assign a provider and listener to `fProvidingListenerHelper`:
+
+```cpp
+myTransportLayer.fProvidingListenerHelper.fpMessageProvider = &myPool;
+myTransportLayer.fProvidingListenerHelper.fpMessageListener = &myUdsLayer;
+myTransportLayer.init();
+```
+
+## Integration with UDS and DoCAN
+
+`DiagDispatcher` (in the `uds` module) extends `AbstractTransportLayer`. It registers itself as the `ITransportMessageListener` on the DoCAN transport layer. Incoming UDS requests arrive at `messageReceived()` on the `DiagDispatcher`, which routes them to the matching `AbstractDiagJob`.
+
+```
+CAN hardware
+    │  CANFrame
+    ▼
+AbstractCANTransceiver (cpp2can)
+    │  raw frames
+    ▼
+DoCanTransportLayer (docan)          ← AbstractTransportLayer subclass
+    │  TransportMessage (assembled)
+    ▼
+DiagDispatcher (uds)                 ← ITransportMessageListener
+    │  DiagReturnCode / response
+    ▼
+AbstractDiagJob tree
+```
+
+## `BufferedTransportMessage`
+
+`transport/BufferedTransportMessage.h` provides a `TransportMessage` subclass that owns its internal buffer — useful for static allocation patterns:
+
+```cpp
+// Typical pool-member pattern
+static transport::BufferedTransportMessage<512> rxMsg;
+rxMsg.init(); // attaches the built-in 512-byte array
+```
+
+The template parameter fixes the buffer size at compile time. The object can be embedded inside a pool structure allocated in `.bss`.

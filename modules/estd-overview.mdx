@@ -1,0 +1,73 @@
+---
+title: "estd: Automotive Embedded C++ Standard Library Guide"
+description: "Static-allocation C++ standard library for automotive embedded software. No heap, no exceptions, deterministic behavior for safety-critical ECU targets."
+---
+
+Eclipse OpenBSW ships `estd`, a carefully scoped C++ standard library subset built for automotive embedded targets where dynamic memory allocation is either prohibited or undesirable. Rather than wrapping or polyfilling `std::`, `estd` re-implements the containers and utilities that embedded firmware most commonly needs, redesigning them so that all storage is owned by the caller and sizes are compile-time constants encoded as template parameters.
+
+## Why estd exists
+
+Production automotive firmware must satisfy strict requirements that the standard C++ library cannot guarantee out of the box:
+
+- **No heap allocation.** Dynamic memory fragmentation leads to non-deterministic latency and, in safety-critical contexts, hard-to-reproduce failures. Every `estd` container stores its backing memory inline — declared on the stack or as a class member.
+- **No exceptions.** Automotive targets routinely compile with `-fno-exceptions`. `estd` containers assert on precondition violations using `estd_assert`, which maps to a configurable handler, instead of throwing.
+- **Deterministic behavior.** Capacity is fixed at compile time. Operations that would exceed capacity trigger an assertion, not a reallocation.
+- **Portability across toolchains.** The library targets C++14 and avoids compiler-specific extensions, making it usable on GCC, Clang, Green Hills, and DIAB toolchains.
+
+## Design principles
+
+**Static sizes as template parameters.** Every container that has a capacity encodes it in the type. `estd::declare::vector<uint8_t, 64>` is a vector that holds up to 64 bytes — no constructor argument, no runtime configuration.
+
+**Base class / declare class split.** Size-parameterized containers expose a size-independent base class (e.g. `estd::vector<T>`) for use in function signatures and member variables. The concrete, storage-owning class lives in the `estd::declare` namespace (e.g. `estd::declare::vector<T, N>`). This lets a single function accept vectors of any capacity without templating on `N`.
+
+**No default construction requirement.** Containers use `estd::constructor<T>` for placement-new, which means you can store types that lack default constructors. The `emplace_back()` pattern returns a `constructor<T>` that you call `.construct(args...)` on.
+
+**Intrusive data structures.** `forward_list` is an intrusive linked list — nodes carry the `next` pointer by inheriting from `forward_list_node<T>`. There is no separate allocation for list metadata.
+
+## When to use estd vs std
+
+| Situation | Recommendation |
+|-----------|---------------|
+| Safety-critical or AUTOSAR code, no heap | Use `estd` |
+| Embedded target, known maximum sizes | Use `estd` |
+| Host-side tooling, tests, no size constraints | Use `std` |
+| Need `std::string`, `std::map` with dynamic sizing | Use `std` off-target; `estd` equivalents on-target |
+
+`estd` types are intentionally compatible with standard iteration patterns, so code written against `estd::vector<T>` works unchanged with range-based `for` loops and standard algorithms from `<algorithm>`.
+
+## Header reference
+
+| Header | Provides |
+|--------|----------|
+| `estd/vector.h` | `estd::vector<T>` base class; `estd::declare::vector<T,N>` concrete static vector |
+| `estd/array.h` | `estd::array<T,N>` — fixed-size sequence container, layout-compatible with C arrays |
+| `estd/forward_list.h` | `estd::forward_list<T>` — intrusive singly linked list; `forward_list_node<T>` base |
+| `estd/object_pool.h` | `estd::object_pool<T>` / `estd::declare::object_pool<T,N>` — fixed pool allocator |
+| `estd/ordered_map.h` | `estd::ordered_map<K,V>` / `estd::declare::ordered_map<K,V,N>` — sorted associative container |
+| `estd/slice.h` | `estd::slice<T>` — non-owning view over contiguous memory (analogous to `std::span`) |
+| `estd/optional.h` | `estd::optional<T>` — value wrapper that may or may not be present, no heap |
+| `estd/variant.h` | `estd::variant<Ts...>` — type-safe discriminated union, stack-allocated |
+| `estd/bitset.h` | `estd::bitset<N>` — fixed-size bitset with bit-manipulation API |
+| `estd/big_endian.h` | `estd::big_endian<T,N>` — struct for big-endian integer serialization; `be_uint16_t` etc. |
+| `estd/functional.h` | `estd::function<R(Ps...)>` — lightweight function pointer/member-function wrapper |
+| `estd/algorithm.h` | `estd::min`, `estd::max`, `estd::swap`, `estd::all_of`, `estd::any_of`, `estd::none_of` |
+| `estd/none.h` | `estd::none_t` / `estd::none` — sentinel for "empty" or "not set" |
+| `estd/constructor.h` | `estd::constructor<T>` — placement-new helper returned by `emplace_back()` and `allocate()` |
+| `estd/uncopyable.h` | `estd::uncopyable` — base class that deletes copy constructor and copy-assignment |
+| `estd/memory.h` | `estd::memory::copy`, `set`, `move`, `is_equal`, `take`, `split` — slice-based memory utilities |
+| `estd/iterator.h` | `estd::next` — iterator advancement helper |
+| `estd/type_list.h` | `estd::type_list<H,T>` — compile-time type list used internally by `variant` |
+| `estd/type_traits.h` | `estd::aligned_mem<T>`, `estd::make_signed`, `estd::make_unsigned`, and re-exports of select `<type_traits>` |
+| `estd/type_utils.h` | `estd::type_utils<T>` — `reinterpret_cast` helpers; `to_underlying`, `underlying_type_t` |
+
+## How estd is used throughout OpenBSW
+
+`estd` is a foundational dependency — virtually every other BSW module links against it:
+
+- **async** uses `estd::forward_list` to maintain runnable task queues without allocating nodes.
+- **transport / UDS** uses `estd::slice<uint8_t>` to represent PDU payloads as non-owning byte views passed between layers.
+- **logger** uses `estd::declare::vector` for ring-buffer storage of log entries.
+- **CAN / Ethernet** use `estd::function` for callback registration without heap-allocated `std::function`.
+- All modules use `estd::optional` to express nullable results without raw pointers or out-parameters.
+
+Because `estd` types integrate naturally with range-based `for` and the algorithms in `<algorithm>`, application code remains idiomatic C++ while meeting embedded constraints.

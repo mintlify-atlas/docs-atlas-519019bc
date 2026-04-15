@@ -1,0 +1,241 @@
+---
+title: "POSIX Platform: Linux and WSL Target for OpenBSW SDK"
+description: "Build Eclipse OpenBSW on Linux or WSL without hardware. Covers SocketCAN, CMake presets, the platform entry point, and peripheral-to-POSIX mappings."
+---
+
+Eclipse OpenBSW is designed for automotive embedded targets, but it builds and runs natively on any POSIX-compliant operating system—no CAN controller, UART hardware, or custom BSP required. The POSIX platform replaces hardware peripherals with OS-level equivalents so you can develop, test, and experiment with the full software stack on a standard Linux machine or Windows Subsystem for Linux (WSL).
+
+## What POSIX support means in OpenBSW
+
+Automotive embedded software typically relies on dedicated hardware for communication buses, timers, and serial consoles. On the POSIX platform, each of those peripherals maps to an OS abstraction:
+
+<Columns cols={2}>
+  <Card title="CAN bus" icon="network-wired">
+    Hardware FlexCAN controller replaced by Linux **SocketCAN**. A virtual (`vcan0`) or physical CAN interface is used transparently via the `socketCanTransceiver` BSP module.
+  </Card>
+  <Card title="Serial console" icon="terminal">
+    Hardware UART replaced by **stdin/stdout**. The `bspStdio` module reads from standard input and writes to standard output, giving you a full interactive terminal console.
+  </Card>
+  <Card title="System timers" icon="clock">
+    Hardware FTM/PIT timers replaced by the `bspSystemTime` module, which uses POSIX monotonic clocks to deliver nanosecond, microsecond, and millisecond time resolution.
+  </Card>
+  <Card title="EEPROM storage" icon="database">
+    Persistent storage is provided by `bspEepromDriver`, which maps EEPROM regions to regular files on the host filesystem rather than physical flash.
+  </Card>
+  <Card title="Ethernet" icon="ethernet">
+    Ethernet is supported via the TAP driver (`tapEthernetDriver`), which creates a virtual network interface and integrates with the lwIP stack.
+  </Card>
+  <Card title="No BSP lifecycle system" icon="circle-xmark">
+    Unlike the S32K148EVB target, the POSIX platform has **no `BspSystem` lifecycle component**. Hardware-dependent initializations are absent by design.
+  </Card>
+</Columns>
+
+## Platform code structure
+
+All POSIX-specific BSP modules live under `platforms/posix/`:
+
+```
+platforms/posix/
+├── bsp/
+│   ├── bspEepromDriver/        # File-backed EEPROM emulation
+│   ├── bspInterruptsImpl/      # Interrupt stubs
+│   ├── bspMcu/                 # MCU abstraction (no-op on POSIX)
+│   ├── bspStdio/               # stdin/stdout console I/O
+│   ├── bspSystemTime/          # Monotonic-clock timers
+│   ├── bspUart/                # UART interface (maps to stdio)
+│   ├── socketCanTransceiver/   # SocketCAN-backed ICanTransceiver
+│   └── tapEthernetDriver/      # TAP virtual Ethernet driver
+├── etlImpl/                    # ETL (Embedded Template Library) glue
+├── lwipSysArch/                # lwIP OS adaptation layer
+└── CMakeLists.txt
+```
+
+The reference application platform entry point is at:
+
+```
+executables/referenceApp/platforms/posix/main/src/main.cpp
+```
+
+## Entry point and system startup
+
+The `main()` function for the POSIX reference application sets up signal handling, initialises `StaticBsp` (which initialises the EEPROM driver), then hands off to `app_main()`—the generic, platform-independent application entry point.
+
+```cpp
+int main()
+{
+    signal(SIGINT, intHandler);
+    main_thread_setup();
+    ::safety::safeSupervisorConstructor.construct();
+    ::platform::staticBsp.init();
+    app_main(); // entry point for the generic part
+    return (1); // we never reach this point
+}
+```
+
+### StaticBsp on POSIX
+
+`StaticBsp` on POSIX is minimal. It holds only the EEPROM driver, which is initialised before the lifecycle starts:
+
+```cpp
+class StaticBsp
+{
+public:
+    void init();
+    eeprom::IEepromDriver& getEepromDriver() { return _eepromDriver; }
+private:
+    ::eeprom::EepromDriver _eepromDriver;
+};
+```
+
+This contrasts sharply with the S32K148EVB target, where `StaticBsp` also owns the ADC, PWM support, CAN PHY, FTM timer, digital I/O, and clock initialisation.
+
+### Platform-specific system registration
+
+Subsystems like `CanSystem` and `TapEthernetSystem` are conditionally compiled and registered into the `LifecycleManager` at level 2. This is controlled by the `Options.cmake` flags for the platform:
+
+```cpp
+void platformLifecycleAdd(::lifecycle::LifecycleManager& lifecycleManager, uint8_t const level)
+{
+    if (level == 2)
+    {
+#ifdef PLATFORM_SUPPORT_CAN
+        lifecycleManager.addComponent("can", canSystem.create(TASK_CAN), level);
+#endif
+#ifdef PLATFORM_SUPPORT_ETHERNET
+        lifecycleManager.addComponent("eth", tapEthernetSystem.create(TASK_ETHERNET), level);
+#endif
+    }
+}
+```
+
+`CanSystem` on POSIX uses `SocketCanTransceiver` internally. The target platform's `CanSystem` uses `FlexCANDevice` instead—the application code above this boundary is identical.
+
+## SocketCAN support
+
+The `socketCanTransceiver` module implements the `ICanTransceiver` interface using the Linux SocketCAN kernel stack. It opens a POSIX socket in non-blocking mode against a named CAN network interface and periodically sends and receives `CANFrame` objects through it.
+
+<Note>
+CAN support is enabled on Linux by default. On macOS, `PLATFORM_SUPPORT_CAN` is disabled automatically because SocketCAN is a Linux-only kernel feature.
+</Note>
+
+### Setting up a virtual CAN interface
+
+Before running the application with CAN enabled, create and bring up a virtual CAN interface:
+
+```bash
+sudo modprobe vcan
+sudo ip link add dev vcan0 type vcan
+sudo ip link set up vcan0
+```
+
+You can then monitor traffic on `vcan0` using standard tools:
+
+```bash
+candump vcan0
+cansend vcan0 001#DEADBEEF
+```
+
+### SocketCanTransceiver configuration
+
+The transceiver is configured with a `DeviceConfig` struct that specifies the interface name. This struct must remain valid for the lifetime of the transceiver object:
+
+```cpp
+SocketCanTransceiver::DeviceConfig config{ "vcan0" };
+SocketCanTransceiver transceiver(config);
+```
+
+The `run()` method must be called periodically from the CAN task context to trigger actual send and receive operations. Listener callbacks registered via `ICanTransceiver` fire in the same task context.
+
+## CMake presets
+
+The POSIX platform ships with several presets in `CMakePresets.json`. Choose the RTOS that matches your target embedded configuration:
+
+<Tabs>
+  <Tab title="FreeRTOS">
+    ```bash
+    cmake --preset posix-freertos
+    cmake --build --preset posix-freertos
+    ```
+    Configures the reference application with `BUILD_TARGET_RTOS=FREERTOS` and `BUILD_TARGET_PLATFORM=POSIX`.
+  </Tab>
+  <Tab title="ThreadX">
+    ```bash
+    cmake --preset posix-threadx
+    cmake --build --preset posix-threadx
+    ```
+    Configures the reference application with `BUILD_TARGET_RTOS=THREADX` and `BUILD_TARGET_PLATFORM=POSIX`.
+  </Tab>
+  <Tab title="FreeRTOS + Rust">
+    ```bash
+    cmake --preset posix-rust
+    cmake --build --preset posix-rust
+    ```
+    Adds `BUILD_RUST=ON` to enable experimental Rust integration alongside the C++ stack.
+  </Tab>
+  <Tab title="Unit tests">
+    ```bash
+    cmake --preset tests-posix-debug
+    cmake --build --preset tests-posix-debug
+    ctest --preset tests-posix-debug
+    ```
+    Builds and runs the unit test suite for all POSIX and generic modules.
+  </Tab>
+</Tabs>
+
+Build outputs land in `build/<preset-name>/` by default.
+
+## Platform feature flags
+
+`Options.cmake` for the POSIX platform declares which subsystems are active:
+
+```cmake
+set(OPENBSW_PLATFORM posix)
+
+# CAN enabled on Linux, disabled on macOS (no SocketCAN)
+set(PLATFORM_SUPPORT_CAN ON CACHE BOOL "Turn CAN support on or off" FORCE)
+
+set(PLATFORM_SUPPORT_ETHERNET ON CACHE BOOL "Turn ethernet support on or off" FORCE)
+set(PLATFORM_SUPPORT_STORAGE  ON CACHE BOOL "Turn persistent storage on or off" FORCE)
+set(PLATFORM_SUPPORT_TRANSPORT ON CACHE BOOL "Turn TRANSPORT support on or off" FORCE)
+set(PLATFORM_SUPPORT_UDS      ON CACHE BOOL "Turn UDS support on or off" FORCE)
+
+# Safety features not applicable on POSIX
+set(PLATFORM_SUPPORT_WATCHDOG OFF CACHE BOOL "Turn OFF Watchdog support" FORCE)
+set(PLATFORM_SUPPORT_MPU      OFF CACHE BOOL "Turn OFF MPU support" FORCE)
+set(PLATFORM_SUPPORT_ROM_CHECK OFF CACHE BOOL "Turn ROM check support off" FORCE)
+```
+
+## Differences from embedded targets
+
+<Tabs>
+  <Tab title="POSIX">
+    - No BSP lifecycle component (`BspSystem`)
+    - No hardware watchdog or MPU
+    - CAN via Linux SocketCAN kernel stack
+    - Console via stdin/stdout (`bspStdio`)
+    - Timers via POSIX monotonic clock
+    - EEPROM emulated as host filesystem files
+    - Ethernet via TAP virtual interface
+    - No ROM integrity check
+    - Runs as a standard Linux process; terminate with Ctrl+C
+  </Tab>
+  <Tab title="S32K148EVB">
+    - `BspSystem` lifecycle component manages BSP hardware at runtime
+    - Hardware watchdog and MPU enforced
+    - CAN via FlexCAN hardware controller at 500 kbit/s
+    - Console via LPUART hardware (`bspUart`)
+    - Timers via FTM/PIT hardware
+    - EEPROM via physical flash / EEPROM peripheral
+    - Ethernet via ENET MAC + TJA1101 PHY
+    - ROM integrity check available
+    - Runs on bare metal; reset via JTAG or power cycle
+  </Tab>
+</Tabs>
+
+<Tip>
+WSL2 supports SocketCAN via `vcan` as long as you use a kernel that includes the `vcan` module. Standard Ubuntu WSL2 kernels include it. Run `modprobe vcan` to verify.
+</Tip>
+
+<Warning>
+WSL1 does **not** support SocketCAN. Use WSL2 or a native Linux environment if you need CAN functionality.
+</Warning>

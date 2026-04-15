@@ -1,0 +1,207 @@
+---
+title: "Eclipse OpenBSW: Structured Per-Component Log Output"
+description: "Learn how to declare logger components, set log levels, and write structured log output in Eclipse OpenBSW using the util/logger module."
+---
+
+Eclipse OpenBSW ships a lightweight, component-scoped logging system that routes `printf`-style messages through a configurable output pipeline. Every log message carries the name of the component that emitted it and a severity level, making it easy to filter noisy subsystems without recompiling. On POSIX the output goes to standard output; on the S32K148EVB it goes to the UART terminal — the same interface your console uses.
+
+## Core macros
+
+Three macros form the public surface of the logging system, all declared in `libs/bsw/util/include/util/logger/Logger.h`:
+
+| Macro | Where used | Purpose |
+|---|---|---|
+| `DECLARE_LOGGER_COMPONENT(Name)` | Header file | Declares `extern uint8_t Name` in `namespace util::logger` |
+| `DEFINE_LOGGER_COMPONENT(Name)` | One `.cpp` file | Defines and zero-initialises the component variable |
+| `LOGGER_COMPONENT_MAPPING_INFO(Level, Name, Color)` | Logger config table | Registers the component with a default level and terminal color |
+
+## Declaring a logger component
+
+The pattern, taken from `libs/bsw/cpp2can`:
+
+<CodeGroup>
+
+```cpp CanLogger.h
+#include "util/logger/Logger.h"
+
+DECLARE_LOGGER_COMPONENT(CAN)
+```
+
+```cpp CanLogger.cpp
+#include "can/CanLogger.h"
+
+DEFINE_LOGGER_COMPONENT(CAN)
+```
+
+</CodeGroup>
+
+Any translation unit that wants to emit `CAN`-scoped messages includes the header. The definition in the `.cpp` file creates the actual `uint8_t` variable that the logger framework uses as a component index.
+
+## Emitting log messages
+
+`util::logger::Logger` provides static methods for each severity level. From `platforms/posix/main/src/systems/CanSystem.cpp`:
+
+```cpp
+using ::util::logger::CAN;
+using ::util::logger::Logger;
+
+void CanSystem::canFrameSent(::can::CANFrame const& frame)
+{
+    Logger::info(
+        CAN,
+        "[CanSystem] CAN frame sent, id=0x%X, length=%d",
+        (int)frame.getId(),
+        (int)frame.getPayloadLength());
+}
+```
+
+The full method set on `Logger`:
+
+```cpp
+Logger::debug   (uint8_t component, char const* fmt, ...);
+Logger::info    (uint8_t component, char const* fmt, ...);
+Logger::warn    (uint8_t component, char const* fmt, ...);
+Logger::error   (uint8_t component, char const* fmt, ...);
+Logger::critical(uint8_t component, char const* fmt, ...);
+Logger::log     (uint8_t component, Level level, char const* fmt, ...);
+```
+
+A call is a no-op when the component's current level is higher than the requested severity — there is no runtime branch overhead beyond a single comparison.
+
+## Log levels
+
+Levels are ordered by priority. Setting a component to a given level silences everything below it:
+
+| Level | Priority | Console name |
+|---|---|---|
+| `DEBUG` | 0 (lowest) | `DEBUG` |
+| `INFO` | 1 | `INFO` |
+| `WARN` | 2 | `WARN` |
+| `ERROR` | 3 | `ERROR` |
+| `CRITICAL` | 4 | `CRITICAL` |
+| `NONE` | 5 (disables all output) | `NONE` |
+
+The default level for every component in the reference application is `DEBUG`, so all messages appear until you change them at runtime.
+
+## Registering components with default levels and colors
+
+The file `executables/referenceApp/application/src/logger/logger.cpp` builds the component mapping table using `LOGGER_COMPONENT_MAPPING_INFO`. Colors are visible on POSIX terminal output where ANSI escape sequences are supported:
+
+```cpp
+START_LOGGER_COMPONENT_MAPPING_INFO_TABLE(loggerComponentInfoTable)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, BSP,       ::util::format::Color::DEFAULT_COLOR)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, COMMON,    ::util::format::Color::DEFAULT_COLOR)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, DEMO,      ::util::format::Color::DEFAULT_COLOR)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, GLOBAL,    ::util::format::Color::DEFAULT_COLOR)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, LIFECYCLE, ::util::format::Color::DARK_GRAY)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, CONSOLE,   ::util::format::Color::DEFAULT_COLOR)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, SAFETY,    ::util::format::Color::DEFAULT_COLOR)
+#ifdef PLATFORM_SUPPORT_CAN
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, CAN,       ::util::format::Color::LIGHT_BLUE)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, DOCAN,     ::util::format::Color::LIGHT_GRAY)
+#endif
+#ifdef PLATFORM_SUPPORT_TRANSPORT
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, TPROUTER,  ::util::format::Color::LIGHT_YELLOW)
+#ifdef PLATFORM_SUPPORT_UDS
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, UDS,       ::util::format::Color::LIGHT_YELLOW)
+#endif
+#endif
+#ifdef PLATFORM_SUPPORT_ETHERNET
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, ETHERNET,  ::util::format::Color::MAGENTA)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, TCP,       ::util::format::Color::CYAN)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, UDP,       ::util::format::Color::LIGHT_GRAY)
+LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, LWIP,      ::util::format::Color::LIGHT_YELLOW)
+#endif
+END_LOGGER_COMPONENT_MAPPING_INFO_TABLE();
+```
+
+The preprocessor guards mean that components only exist in binaries compiled with the corresponding feature flags, keeping memory usage minimal on constrained targets.
+
+## How logging output appears
+
+<Tabs>
+  <Tab title="POSIX">
+    Log messages go to standard output. Each line is prefixed with a monotonic timestamp (in milliseconds), the application name, the component name, and the severity level:
+
+    ```
+    10133: RefApp: CONSOLE: INFO: Received console command "lc level 7"
+    10135: RefApp: LIFECYCLE: INFO: Shutdown level 8
+    10135: RefApp: LIFECYCLE: INFO: Shutdown demo
+    10136: RefApp: LIFECYCLE: DEBUG: Shutdown demo done
+    ```
+
+    On a colour-capable terminal, different components appear in the colour configured in the mapping table — `CAN` in light blue, `LIFECYCLE` in dark grey, and so on.
+  </Tab>
+  <Tab title="S32K148EVB">
+    On the embedded target, log output is sent over the UART terminal at the baud rate configured in `bsp/uart/UartConfig.h`. Connect a serial terminal at the matching baud rate to see the same structured output. No ANSI colour codes are emitted because most embedded terminal emulators do not render them.
+  </Tab>
+</Tabs>
+
+## Changing levels at runtime with the `logger` command
+
+The `logger level` console command lets you adjust component levels without recompiling:
+
+```bash
+# Print current levels for all components
+> logger level
+
+# Set all components to INFO
+> logger level INFO
+
+# Set only the DEMO component to DEBUG
+> logger level DEMO DEBUG
+```
+
+<Tip>
+Raise noisy components (such as `DOCAN` or `TPROUTER`) to `WARN` or `ERROR` while debugging application-level issues. Lower `LIFECYCLE` to `DEBUG` to trace the exact timing of each transition.
+</Tip>
+
+## Adding your own logger component
+
+<Steps>
+  <Step title="Create a header that declares the component">
+    ```cpp
+    // include/mymodule/MyModuleLogger.h
+    #include "util/logger/Logger.h"
+
+    DECLARE_LOGGER_COMPONENT(MYMODULE)
+    ```
+  </Step>
+  <Step title="Define the component in one .cpp file">
+    ```cpp
+    // src/mymodule/MyModuleLogger.cpp
+    #include "mymodule/MyModuleLogger.h"
+
+    DEFINE_LOGGER_COMPONENT(MYMODULE)
+    ```
+  </Step>
+  <Step title="Register it in the mapping table">
+    In `executables/referenceApp/application/src/logger/logger.cpp`, add a line inside the `START/END_LOGGER_COMPONENT_MAPPING_INFO_TABLE` block:
+
+    ```cpp
+    LOGGER_COMPONENT_MAPPING_INFO(_DEBUG, MYMODULE, ::util::format::Color::DEFAULT_COLOR)
+    ```
+  </Step>
+  <Step title="Emit log messages">
+    Include your header in any file that needs to log and call `Logger::info` (or any other level):
+
+    ```cpp
+    #include "mymodule/MyModuleLogger.h"
+    #include "util/logger/Logger.h"
+
+    using ::util::logger::MYMODULE;
+    using ::util::logger::Logger;
+
+    Logger::info(MYMODULE, "initialised with param=%d", param);
+    ```
+  </Step>
+</Steps>
+
+<CardGroup cols={2}>
+  <Card title="Console commands" icon="terminal" href="/concepts/console-commands">
+    Use the logger console command to adjust levels without recompiling.
+  </Card>
+  <Card title="Lifecycle management" icon="layers-2" href="/concepts/lifecycle">
+    The LIFECYCLE component logs each state transition as the system starts up.
+  </Card>
+</CardGroup>

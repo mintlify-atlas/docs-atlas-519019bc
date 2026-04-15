@@ -1,0 +1,380 @@
+---
+title: "UDS Diagnostics (ISO 14229) in Eclipse OpenBSW"
+description: "Implement ISO 14229 UDS services in OpenBSW using AbstractDiagJob, DoCAN transport (ISO 15765-2), and UdsSystem over CAN or Ethernet via DoIP."
+---
+
+Unified Diagnostic Services (ISO 14229, commonly called UDS) is the standard protocol for automotive ECU diagnostics. Eclipse OpenBSW provides a complete UDS stack that is deliberately decoupled from the underlying transport: the same diagnostic job implementations work over CAN via DoCAN (ISO 15765-2) or over Ethernet via DoIP (ISO 13400). This page explains the layering, the `AbstractDiagJob` API, the supported UDS services in the reference application, and how to send a diagnostic request with the included `UdsTool`.
+
+## Architecture overview
+
+The OpenBSW UDS stack follows a layered architecture. Higher-numbered run levels depend on lower-numbered ones being fully started:
+
+| Run level | Component | Async context | Role |
+|---|---|---|---|
+| 4 | `TransportSystem` | `TASK_UDS` | Routes messages between transport layers and UDS dispatcher |
+| 5 | `DoCanSystem` | `TASK_CAN` | ISO 15765-2 framing over CAN |
+| 5 | `EthernetSystem` | `TASK_ETHERNET` | lwIP network stack |
+| 6 | `DoIpServerSystem` | `TASK_ETHERNET` | DoIP server (ISO 13400-2:2012) |
+| 7 | `UdsSystem` | `TASK_UDS` | ISO 14229 service handler |
+
+`TransportSystem` acts as the hub: it holds a `TransportRouterSimple` that maps logical addresses to transport layers. `DoCanSystem` and `DoIpServerSystem` both register their `AbstractTransportLayer` implementations with `TransportSystem`. `UdsSystem` also registers its `DiagDispatcher` as a transport layer listener, so incoming transport messages from either path are dispatched to the correct diagnostic job.
+
+```
+cansend / UdsTool
+      │
+  SocketCanTransceiver (POSIX) or CanFlex2Transceiver (S32K148)
+      │
+  DoCanSystem  ── ISO 15765-2 segmentation/reassembly
+      │
+  TransportSystem (TransportRouterSimple)
+      │
+  UdsSystem (DiagDispatcher → AbstractDiagJob tree)
+```
+
+## DoCAN transport layer (`DoCanSystem`)
+
+`DoCanSystem` (in `executables/referenceApp/application/include/systems/DoCanSystem.h`) configures and owns the ISO 15765-2 transport layer over CAN. In the reference application it listens on CAN ID `0x02A` (request) and responds on CAN ID `0x0F0`.
+
+```cpp
+// executables/referenceApp/application/include/systems/DoCanSystem.h
+
+class DoCanSystem final
+: public ::lifecycle::AsyncLifecycleComponent
+{
+public:
+    static size_t const NUM_CAN_TRANSPORT_LAYERS = 1UL;
+
+    using AddressingType    = ::docan::DoCanNormalAddressing<>;
+    using DataLinkLayerType = AddressingType::DataLinkLayerType;
+
+    DoCanSystem(
+        ::transport::ITransportSystem& transportSystem,
+        ::can::ICanSystem& canSystem,
+        ::async::ContextType asyncContext);
+
+    void init()     final;
+    void run()      final;
+    void shutdown() final;
+};
+```
+
+`DoCanSystem` obtains the `ICanTransceiver` from `ICanSystem`, creates a `DoCanPhysicalCanTransceiver`, and registers the resulting `DoCanTransportLayer` with `TransportSystem`. The transport layer handles Single Frame, First Frame, Consecutive Frame, and Flow Control messages automatically.
+
+## `UdsSystem` lifecycle component
+
+`UdsSystem` (in `executables/referenceApp/application/include/systems/UdsSystem.h`) owns all diagnostic job instances and a `DiagDispatcher`. During `init()` it registers every job into a `DiagJobRoot` tree and connects the dispatcher to `TransportSystem`:
+
+```cpp
+// executables/referenceApp/application/include/systems/UdsSystem.h
+
+class UdsSystem
+: public lifecycle::AsyncLifecycleComponent
+{
+public:
+    UdsSystem(
+        lifecycle::LifecycleManager& lManager,
+        transport::ITransportSystem& transportSystem,
+        ::async::ContextType context,
+        uint16_t udsAddress);
+
+    void init()     override;
+    void run()      override;
+    void shutdown() override;
+
+private:
+    DiagJobRoot                  _jobRoot;
+    DiagnosticSessionControl     _diagnosticSessionControl;
+    CommunicationControl         _communicationControl;
+    ReadDataByIdentifier         _readDataByIdentifier;
+    WriteDataByIdentifier        _writeDataByIdentifier;
+    RoutineControl               _routineControl;
+    ReadIdentifierFromMemory     _read22Cf01;  // DID 0xCF01
+    WriteIdentifierToMemory      _write2eCf03; // DID 0xCF03
+    TesterPresent                _testerPresent;
+    DiagDispatcher               _udsDispatcher;
+};
+```
+
+## Supported UDS services
+
+The reference application registers the following services in `UdsSystem::addDiagJobs()`:
+
+<CodeGroup>
+
+```cpp Read services (SID 0x22)
+// SID 0x22 — ReadDataByIdentifier
+_jobRoot.addAbstractDiagJob(_readDataByIdentifier);
+
+// DID 0xCF01: returns a fixed 24-byte response from ROM
+_jobRoot.addAbstractDiagJob(_read22Cf01);
+
+// DID 0xCF02: reads a value from a "pot" (configurable source)
+_jobRoot.addAbstractDiagJob(_read22Cf02);
+```
+
+```cpp Write services (SID 0x2E)
+// SID 0x2E — WriteDataByIdentifier
+_jobRoot.addAbstractDiagJob(_writeDataByIdentifier);
+
+// DID 0xCF03: stores 3 bytes in RAM
+_jobRoot.addAbstractDiagJob(_write2eCf03);
+```
+
+```cpp Routine control (SID 0x31)
+// SID 0x31 — RoutineControl
+_jobRoot.addAbstractDiagJob(_routineControl);
+_jobRoot.addAbstractDiagJob(_startRoutine);
+_jobRoot.addAbstractDiagJob(_stopRoutine);
+_jobRoot.addAbstractDiagJob(_requestRoutineResults);
+```
+
+```cpp Session and presence services
+// SID 0x3E — TesterPresent
+_jobRoot.addAbstractDiagJob(_testerPresent);
+
+// SID 0x10 — DiagnosticSessionControl
+_jobRoot.addAbstractDiagJob(_diagnosticSessionControl);
+
+// SID 0x28 — CommunicationControl
+_jobRoot.addAbstractDiagJob(_communicationControl);
+```
+
+</CodeGroup>
+
+## `AbstractDiagJob`: implementing a UDS service
+
+Every UDS service or sub-service in OpenBSW derives from `AbstractDiagJob` (in `libs/bsw/uds/include/uds/base/AbstractDiagJob.h`). Jobs form a tree: a parent `Service` matches the SID byte, and child jobs match further bytes such as the DID or sub-function.
+
+```cpp
+// libs/bsw/uds/include/uds/base/AbstractDiagJob.h
+
+class AbstractDiagJob : public ::etl::uncopyable
+{
+public:
+    static uint8_t const VARIABLE_REQUEST_LENGTH  = 0xFFU;
+    static uint8_t const VARIABLE_RESPONSE_LENGTH = 0xFFU;
+
+    // The public entry point — calls verify() then process()
+    DiagReturnCode::Type execute(
+        IncomingDiagConnection& connection,
+        uint8_t const request[],
+        uint16_t requestLength);
+
+    // Add a child job (e.g. a DID handler under a service handler)
+    ErrorCode addAbstractDiagJob(AbstractDiagJob& job);
+
+    // Called when a response has been sent
+    virtual void responseSent(
+        IncomingDiagConnection& connection, ResponseSendResult result);
+
+protected:
+    // Return NOT_RESPONSIBLE if this job doesn't own the request;
+    // return OK to accept it and proceed to process()
+    virtual DiagReturnCode::Type verify(
+        uint8_t const request[], uint16_t requestLength) = 0;
+
+    // Build and send the response via connection
+    virtual DiagReturnCode::Type process(
+        IncomingDiagConnection& connection,
+        uint8_t const* const request,
+        uint16_t requestLength);
+};
+```
+
+### `ReadIdentifierFromMemory`: a ready-made read job
+
+`ReadIdentifierFromMemory` (in `libs/bsw/uds/include/uds/jobs/ReadIdentifierFromMemory.h`) is a concrete job that responds to a specific DID with a fixed byte array. `UdsSystem` uses it for DID `0xCF01`:
+
+```cpp
+// executables/referenceApp/application/src/systems/UdsSystem.cpp
+
+uint8_t const responseData22Cf01[]
+    = {0x01, 0x02, 0x00, 0x02, 0x22, 0x02, 0x16, 0x0F,
+       0x01, 0x00, 0x00, 0x6D, 0x2F, 0x00, 0x00, 0x01,
+       0x06, 0x00, 0x00, 0x8F, 0xE0, 0x00, 0x00, 0x01};
+
+// In UdsSystem constructor:
+, _read22Cf01(0xCF01, responseData22Cf01)
+```
+
+`ReadIdentifierFromMemory` automatically handles the SID/DID matching, builds the positive response header (`0x62, 0xCF, 0x01, …`), and copies the data into the response buffer.
+
+## UDS over CAN: step-by-step example
+
+This example uses a POSIX build with `vcan0` configured (see the [CAN page](/communication/can) for setup instructions).
+
+<Steps>
+  <Step title="Start the reference application and candump">
+    In terminal 1, run the application. In terminal 2:
+
+    ```bash
+    candump vcan0
+    ```
+  </Step>
+  <Step title="Send a raw UDS ReadDataByIdentifier request">
+    In terminal 3, send a Single Frame UDS request for DID `0xCF01`:
+
+    ```bash
+    cansend vcan0 02A#0322CF0100000000
+    ```
+
+    Frame breakdown:
+    - `0x03` — PCI byte: Single Frame, 3 payload bytes
+    - `0x22` — UDS SID: ReadDataByIdentifier
+    - `0xCF01` — DID to read
+    - `0x00000000` — padding
+
+    `candump` shows the request and first response frame:
+
+    ```
+    vcan0  02A   [8]  03 22 CF 01 00 00 00 00
+    vcan0  0F0   [8]  10 1B 62 CF 01 01 02 00
+    ```
+
+    The response starts a multi-frame sequence (`0x10 1B` = First Frame, 27 bytes total).
+  </Step>
+  <Step title="Use UdsTool for a complete exchange">
+    `cansend` does not implement ISO 15765-2 flow control, so the remaining frames time out. Use the bundled `UdsTool` instead:
+
+    ```bash
+    udstool read \
+      --can \
+      --channel vcan0 \
+      --txid 2A \
+      --rxid F0 \
+      --did cf01 \
+      --config tools/UdsTool/app/canConfig.json
+    ```
+
+    Successful output:
+
+    ```
+    62cf01010200022202160f0100006d2f0000010600008fe0000001
+    <PositiveResponse: [ReadDataByIdentifier] - 26 data bytes at ...>
+    ```
+
+    The full exchange over `candump`:
+
+    ```
+    vcan0  02A   [8]  03 22 CF 01 00 00 00 00   ← request
+    vcan0  0F0   [8]  10 1B 62 CF 01 01 02 00   ← first frame
+    vcan0  02A   [8]  30 08 20 00 00 00 00 00   ← flow control
+    vcan0  0F0   [8]  21 02 22 02 16 0F 01 00   ← consecutive frame 1
+    vcan0  0F0   [8]  22 00 6D 2F 00 00 01 06   ← consecutive frame 2
+    vcan0  0F0   [8]  23 00 00 8F E0 00 00 01   ← consecutive frame 3
+    ```
+  </Step>
+</Steps>
+
+## UDS over Ethernet (DoIP)
+
+The reference application also supports UDS over IP using the DoIP server system (`DoIpServerSystem`). DoIP version 2 (ISO 13400-2:2012) is implemented.
+
+`DoIpServerSystem` provides a `DoIpServerTransportLayer` that is registered with `TransportSystem` at run level 6. When a diagnostic client connects over TCP and activates routing, UDS messages flow through the same `DiagDispatcher` used for the CAN path.
+
+```bash
+# POSIX target at 192.168.0.201
+udstool read \
+  --eth \
+  --host 192.168.0.201 \
+  --ecu 002a \
+  --source ef1 \
+  --did cf01
+```
+
+```bash
+# S32K148 target at 192.168.0.200
+udstool read \
+  --eth \
+  --host 192.168.0.200 \
+  --ecu 002a \
+  --source ef1 \
+  --did cf01
+```
+
+Expected output is identical to the CAN path:
+
+```
+62cf01010200022202160f0100006d2f0000010600008fe0000001
+<PositiveResponse: [ReadDataByIdentifier] - 26 data bytes at ...>
+```
+
+<Tip>
+  Ensure `udstool` version `0.0.3` or later is installed for DoIP-2 support. Check with `pip show udstool`.
+</Tip>
+
+## Implementing a custom UDS service
+
+<Steps>
+  <Step title="Subclass AbstractDiagJob">
+    ```cpp
+    #include <uds/base/AbstractDiagJob.h>
+    #include <uds/connection/IncomingDiagConnection.h>
+
+    namespace uds
+    {
+
+    class MyDiagJob : public AbstractDiagJob
+    {
+    public:
+        MyDiagJob()
+        : AbstractDiagJob(
+            _request,
+            sizeof(_request),
+            /* prefixLength */ 1,  // parent handles SID byte
+            /* requestPayloadLength */ 0,
+            /* responseLength */ VARIABLE_RESPONSE_LENGTH,
+            DiagSession::ALL_SESSIONS())
+        {}
+
+    protected:
+        DiagReturnCode::Type verify(
+            uint8_t const request[], uint16_t requestLength) override
+        {
+            // Return NOT_RESPONSIBLE if the request doesn't match
+            if (requestLength < 3 || request[1] != 0xBE || request[2] != 0xEF)
+            {
+                return DiagReturnCode::ISO_REQUEST_OUT_OF_RANGE;
+            }
+            return DiagReturnCode::OK;
+        }
+
+        DiagReturnCode::Type process(
+            IncomingDiagConnection& connection,
+            uint8_t const* const request,
+            uint16_t requestLength) override
+        {
+            // Send a positive response
+            uint8_t response[] = {0x42, 0xBE, 0xEF, 0x01};
+            connection.sendPositiveResponse(response, sizeof(response));
+            return DiagReturnCode::OK;
+        }
+
+    private:
+        static uint8_t const _request[];
+    };
+
+    uint8_t const MyDiagJob::_request[] = {0x22, 0xBE, 0xEF};
+
+    } // namespace uds
+    ```
+  </Step>
+  <Step title="Register in UdsSystem::addDiagJobs()">
+    ```cpp
+    _jobRoot.addAbstractDiagJob(_myDiagJob);
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  `AbstractDiagJob` instances must outlive the `DiagJobRoot` they are registered with. Declare them as members of `UdsSystem` rather than as local variables.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="CAN bus setup" icon="car" href="/communication/can">
+    Configure virtual or hardware CAN transceivers, filters, and the CanSystem lifecycle component.
+  </Card>
+  <Card title="Ethernet and DoIP" icon="network" href="/communication/ethernet">
+    Learn how the lwIP stack and DoIpServerSystem provide the Ethernet transport path for UDS.
+  </Card>
+</CardGroup>

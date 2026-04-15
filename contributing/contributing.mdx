@@ -1,0 +1,227 @@
+---
+title: "Contributing to Eclipse OpenBSW: Guide and Workflow"
+description: "Eclipse Contributor Agreement, fork-branch-PR workflow, commit message rules, pull request review process, and community channels for Eclipse OpenBSW."
+---
+
+Eclipse OpenBSW is an open-source project hosted on GitHub under the Eclipse Foundation. Anyone can contribute — bug fixes, new features, documentation improvements, and CI enhancements are all welcome. Before you start, familiarize yourself with the project by setting up a working environment, reading these guidelines, and reviewing the Code of Conduct.
+
+## Prerequisites
+
+Before contributing code, you should:
+
+- Have a working build and test environment (see the setup guides in the documentation)
+- Be familiar with the [coding guidelines](/contributing/guidelines) and [testing requirements](/contributing/testing)
+- Ensure your contribution passes all automated builds, tests, and documentation builds
+
+## Eclipse Contributor Agreement
+
+Every author must electronically sign the **Eclipse Contributor Agreement (ECA)** before any contribution can be accepted. This is a legal requirement of the Eclipse Foundation.
+
+<Steps>
+  <Step title="Create an Eclipse Foundation account">
+    Visit [eclipse.org/contribute/cla](https://www.eclipse.org/contribute/cla/) and create an account if you do not already have one.
+  </Step>
+
+  <Step title="Sign the ECA">
+    Log into the [Eclipse projects forge](https://www.eclipse.org/contribute/cla/), click **Eclipse Contributor Agreement**, and complete the form.
+  </Step>
+
+  <Step title="Use the same email address">
+    Use the same email address for your Eclipse account that you use for Git commits. The ECA check is performed against the commit author email.
+  </Step>
+</Steps>
+
+For more information, see the [Eclipse Committer Handbook](https://www.eclipse.org/projects/handbook/#resources-commit).
+
+## Contribution workflow
+
+<Steps>
+  <Step title="Open or find an issue">
+    Before investing significant time, discuss your change with the team through a [GitHub issue](https://github.com/eclipse-openbsw/openbsw/issues). Check whether the issue already exists. For bugs, include reproduction steps. For features, describe the use case and motivation.
+  </Step>
+
+  <Step title="Fork the repository">
+    Fork [eclipse-openbsw/openbsw](https://github.com/eclipse-openbsw/openbsw) on GitHub to your own account.
+  </Step>
+
+  <Step title="Create a branch">
+    ```bash
+    git checkout -b newBranchName
+    ```
+
+    Use a short, descriptive branch name that summarizes the change.
+  </Step>
+
+  <Step title="Make your changes">
+    Follow the coding guidelines and testing requirements. Ensure all existing tests pass and add new tests for any new functionality. Build the documentation if you add or modify docs.
+  </Step>
+
+  <Step title="Commit your changes">
+    ```bash
+    git commit -m "Add some feature or fix some bug"
+    ```
+
+    Follow the commit message format described below.
+  </Step>
+
+  <Step title="Push and open a pull request">
+    ```bash
+    git push origin newBranchName
+    ```
+
+    Open a pull request against the `main` branch of `eclipse-openbsw/openbsw`.
+  </Step>
+</Steps>
+
+## Commit message format
+
+Well-formed commit messages are read by developers, project managers, and automated tools. Follow these rules:
+
+<AccordionGroup>
+  <Accordion title="Subject line and body">
+    A commit message consists of a brief subject line, a blank line, and an optional body:
+
+    ```
+    <single subject line>
+
+    <optional body>
+    <which may span>
+    <multiple lines>
+    ```
+
+    For simple changes, omit the body entirely:
+
+    ```bash
+    git commit -m "Fix typos in ethernet driver documentation"
+    ```
+  </Accordion>
+
+  <Accordion title="Subject line rules">
+    - Plain text only — no markup
+    - Maximum 72 characters
+    - Start with a capital letter
+    - No trailing period
+    - Imperative form: "Fix bug", not "Fixed bug" or "Fixes bug"
+
+    Test your subject line: "If applied, this commit will `<subject line>`."
+  </Accordion>
+
+  <Accordion title="Body rules">
+    - Explain *what* changed and *why*, not *how* (the diff shows the how)
+    - Allowed styling: quotes, bullet lists (`-` or `*`, consistent per level), numbered lists, backticks for identifiers, 4-space-indented code blocks, `*bold*` and `_italic_` (use sparingly)
+    - Lines should stay within 72 characters
+  </Accordion>
+
+  <Accordion title="Marking bugs">
+    Bugfixes must include one of the following keywords (case-insensitive): `fix`, `fixes`, `fixed`, `fixing`, `bugfix`, `bugfixes`, `bugfixed`, `bugfixing`. Projects building on OpenBSW use these to identify commits they may need to synchronize.
+  </Accordion>
+
+  <Accordion title="Referencing tickets">
+    Include related issue numbers in the message body using `#<number>`. Do not use the limited subject line space for ticket references.
+
+    ```
+    Resolves:
+    #1234: Short description of the issue being resolved
+
+    See also:
+    #1010: Short description of a related issue
+    ```
+  </Accordion>
+
+  <Accordion title="Avoid generic messages">
+    Specify where and what rather than using broad descriptions:
+
+    ```bash
+    # Too generic
+    Fix warnings
+
+    # Better
+    Fix implicit type casts in storage module
+
+    Fixes clang-tidy rule cppcoreguidelines-narrowing-conversions.
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Good commit message example
+
+```
+Summarize changes in around 72 characters or less
+
+Leave an empty line after the summary.
+Afterwards you can add additional context information.
+What has been done and why.
+After this paragraph keep an empty line and put the following fields
+(Resolves, See also) if you have tickets related to the change.
+
+* Some bullet point
+* Another bullet point
+  - Sub1
+  - Sub2
+
+Resolves:
+#1234: Short description of the issue being resolved
+
+See also:
+#1010: Short description of a related issue
+#1011: Another description
+```
+
+## Pull request guidelines
+
+PR descriptions follow the same rules as commit messages, with two exceptions: lines are not limited to 72 characters, and all GitHub markdown syntax is allowed.
+
+- If a PR contains one commit, the description can be identical to the commit message.
+- If a PR contains multiple commits, the description should summarize the commits.
+
+### Hardware test tags
+
+Every PR must have exactly one of the following tags before it is ready to merge:
+
+| Tag | Meaning |
+|---|---|
+| `tested_on_hw` | A defined set of tests ran successfully on the S32K148 reference hardware. Set manually by the author or automatically by hardware CI. |
+| `no_hw_test_required` | The change is minor or non-functional. Set by the author or a project committer. |
+
+### Approval process
+
+Committers have the authority to approve and merge PRs. A single committer may approve and merge without consulting others for small, well-understood changes:
+
+- Bug fixes
+- Documentation improvements
+- CI robustness improvements
+- Feature enhancements
+
+Changes that affect processes, strategies, fundamental APIs, or workspace structure must be discussed with other committers before merging:
+
+- Workspace structure changes
+- Completely new features
+- Compiler support changes
+- Guideline changes
+
+When in doubt, consult other committers.
+
+### PR checklist
+
+Before approving, committers verify:
+
+- Commit messages and PR description follow the guidelines
+- The contribution is useful and belongs in OpenBSW
+- Documentation is provided for new or changed functionality
+- Tests are added or updated appropriately
+- Code, tests, and documentation comply with all guidelines
+
+If any item is not yet addressed, the PR must not be merged. A GitHub issue can be created for post-delivery items, linked from the PR.
+
+## Where to ask questions
+
+- **GitHub Issues**: [github.com/eclipse-openbsw/openbsw/issues](https://github.com/eclipse-openbsw/openbsw/issues) — for bugs and feature requests
+- **Mailing list**: [openbsw-dev](https://accounts.eclipse.org/mailing-list/openbsw-dev) — for developer discussions; check the archives before posting
+
+## Code of conduct
+
+All contributors are expected to follow the [Eclipse Community Code of Conduct](https://www.eclipse.org/org/documents/Community_Code_of_Conduct.php). The project operates under Eclipse Foundation governance, and all participation in project spaces — GitHub, the mailing list, and events — is subject to this code.
+
+Positive behaviors include welcoming inclusive language, respecting differing viewpoints, giving and receiving constructive criticism gracefully, and focusing on what is best for the community. Harassment, personal attacks, and discriminatory language are not acceptable and can be reported to [conduct@eclipse-foundation.org](mailto:conduct@eclipse-foundation.org). All reports are investigated confidentially.
+
+Contributors who violate the code of conduct may face temporary or permanent repercussions as determined by the Conduct Committee.

@@ -1,0 +1,231 @@
+---
+title: "logger module — per-component structured logging API"
+description: "OpenBSW logger module API: Logger class, log levels, DECLARE_LOGGER_COMPONENT, ComponentMapping, ComponentConfig, and LoggerComposition integration."
+---
+
+The `logger` module provides structured, per-component log filtering for embedded C++ applications. Each software subsystem declares its own *logger component* — a named token with an independent log level — and emits messages through the static `Logger` facade. A `ComponentMapping` table maps component tokens to human-readable names and initial levels, and a pluggable `IEntryOutput` backend decides how messages reach the outside world (console, ring buffer, serial port, etc.).
+
+## Log levels
+
+Defined in `util/logger/LevelInfo.h`:
+
+```cpp
+namespace util::logger
+{
+enum Level
+{
+    LEVEL_DEBUG    = 0,
+    LEVEL_INFO     = 1,
+    LEVEL_WARN     = 2,
+    LEVEL_ERROR    = 3,
+    LEVEL_CRITICAL = 4,
+    LEVEL_NONE     = 5   // disables all logging for a component
+};
+} // namespace util::logger
+```
+
+Each component is assigned a minimum level. Messages below that level are dropped before any formatting occurs, so disabled logging adds no measurable overhead in production builds.
+
+## Declaring a logger component
+
+Every translation unit that emits log messages needs a *component token*: a global `uint8_t` that the mapping system populates at runtime.
+
+**Header** (one per component):
+
+```cpp
+// mymodule/MyModule.h
+#include <util/logger/Logger.h>
+
+DECLARE_LOGGER_COMPONENT(MY_MODULE)
+```
+
+**Source file** (exactly once per component):
+
+```cpp
+// mymodule/MyModule.cpp
+#include "mymodule/MyModule.h"
+
+DEFINE_LOGGER_COMPONENT(MY_MODULE)
+```
+
+`DECLARE_LOGGER_COMPONENT` expands to an `extern uint8_t` declaration in `namespace util::logger`. `DEFINE_LOGGER_COMPONENT` provides the definition, initialized to `COMPONENT_NONE` until the mapping is applied.
+
+## Emitting log messages — `util::logger::Logger`
+
+The `Logger` class in `util/logger/Logger.h` is a static facade with no instance state:
+
+```cpp
+namespace util::logger
+{
+class Logger
+{
+public:
+    static void init(IComponentMapping& componentMapping, ILoggerOutput& output);
+    static void shutdown();
+
+    static bool isEnabled(uint8_t componentIndex, Level level);
+    static Level getLevel(uint8_t componentIndex);
+
+    // General-purpose emit (level selected at runtime)
+    static void log(uint8_t componentIndex, Level level, char const* str, ...);
+    static void log(uint8_t componentIndex, Level level, char const* str, va_list ap);
+
+    // Level-specific convenience methods
+    static void debug   (uint8_t componentIndex, char const* str, ...);
+    static void info    (uint8_t componentIndex, char const* str, ...);
+    static void warn    (uint8_t componentIndex, char const* str, ...);
+    static void error   (uint8_t componentIndex, char const* str, ...);
+    static void critical(uint8_t componentIndex, char const* str, ...);
+};
+} // namespace util::logger
+```
+
+All methods accept a `componentIndex` (the value held in the `uint8_t` component token after mapping is applied) and a `printf`-style format string.
+
+**Emitting a message:**
+
+```cpp
+#include <util/logger/Logger.h>
+#include "mymodule/MyModule.h"
+
+void MyModule::doWork()
+{
+    ::util::logger::Logger::debug(MY_MODULE, "doWork: counter=%d", _counter);
+
+    if (_counter > MAX)
+    {
+        ::util::logger::Logger::warn(MY_MODULE, "counter overflow, resetting");
+        _counter = 0;
+    }
+}
+```
+
+## Defining the component mapping table
+
+The mapping table associates each component token with a name string and initial log level. Use the macros from `logger/ComponentMapping.h`:
+
+```cpp
+#include <logger/ComponentMapping.h>
+
+// Build the component info table
+START_LOGGER_COMPONENT_MAPPING_INFO_TABLE(componentInfoTable)
+    LOGGER_COMPONENT_MAPPING_INFO(LEVEL_INFO,  MY_MODULE,  "MyModule")
+    LOGGER_COMPONENT_MAPPING_INFO(LEVEL_WARN,  CAN_DRIVER, "CanDriver")
+    LOGGER_COMPONENT_MAPPING_INFO(LEVEL_DEBUG, UDS_LAYER,  "UDS")
+END_LOGGER_COMPONENT_MAPPING_INFO_TABLE()
+
+// Build the level info table (use the defaults)
+START_LOGGER_LEVEL_INFO_TABLE(levelInfoTable)
+    LOGGER_LEVEL_INFO(LEVEL_DEBUG,    DEBUG)
+    LOGGER_LEVEL_INFO(LEVEL_INFO,     INFO)
+    LOGGER_LEVEL_INFO(LEVEL_WARN,     WARN)
+    LOGGER_LEVEL_INFO(LEVEL_ERROR,    ERROR)
+    LOGGER_LEVEL_INFO(LEVEL_CRITICAL, CRITICAL)
+    LOGGER_LEVEL_INFO(LEVEL_NONE,     NONE)
+END_LOGGER_LEVEL_INFO_TABLE()
+
+// Instantiate the mapping (global logger component used as level override anchor)
+DEFINE_LOGGER_COMPONENT_MAPPING(
+    MyMappingType,     // typedef name for the ComponentMapping instance
+    myComponentMapping,
+    componentInfoTable,
+    levelInfoTable,
+    MY_MODULE)         // global component used for the global level override
+```
+
+## `ComponentConfig<N>` — connecting mapping to Logger
+
+`ComponentConfig` (in `logger/ComponentConfig.h`) wraps a `ComponentMapping` and provides `start()` / `shutdown()` integration with the `Logger` singleton:
+
+```cpp
+namespace logger
+{
+template<uint8_t IndexUpperBound>
+class ComponentConfig : public IComponentConfig
+{
+public:
+    explicit ComponentConfig(ComponentMapping<IndexUpperBound>& componentMapping);
+
+    void start(::util::logger::ILoggerOutput& output);  // calls Logger::init()
+    void shutdown();                                     // calls Logger::shutdown()
+
+    uint8_t getMappingSize() const override;
+    ::util::logger::Level getLevel(uint8_t componentIndex) const override;
+    void setLevel(uint8_t componentIndex, ::util::logger::Level level) override;
+    ::util::logger::ComponentInfo getComponentInfo(uint8_t componentIndex) const override;
+};
+} // namespace logger
+```
+
+Call `start(output)` from your component's `init()` or `run()` lifecycle hook, and `shutdown()` from the `shutdown()` hook.
+
+## `LoggerComposition` — ready-to-use console logger
+
+`loggerIntegration/include/logger/LoggerComposition.h` bundles a buffered ring-buffer output with a console formatter into a single object that suits most development and integration builds:
+
+```cpp
+namespace logger
+{
+class LoggerComposition
+{
+public:
+    using ConfigStart = ::etl::delegate<void(::util::logger::ILoggerOutput&)>;
+    using ConfigStop  = ::etl::delegate<void()>;
+
+    explicit LoggerComposition(
+        ::util::logger::IComponentMapping& componentMapping,
+        char const* name);
+
+    void start(ConfigStart const& configStart);
+    void run();
+    void stop(ConfigStop const& configStop);
+};
+} // namespace logger
+```
+
+Internally it holds a `BufferedLoggerOutput` (8 kB ring buffer, entries up to 128 bytes each) and a `ConsoleEntryFormatter` that writes human-readable lines. Call `run()` periodically from a task to drain the buffer to the console output.
+
+## Buffered output configuration
+
+From `loggerIntegration/include/logger/Config.h`:
+
+```cpp
+namespace logger
+{
+using EntryIndexType = uint32_t;
+using TimestampType  = uint32_t;
+
+using BufferedLoggerOutputType = ::logger::declare::BufferedLoggerOutput<
+    1024u * 8u,                                         // BufferSize (8 kB)
+    ::interrupts::SuspendResumeAllInterruptsScopedLock, // ISR-safe lock
+    128,                                                // MaxEntrySize in bytes
+    uint16_t,                                           // entry header type
+    EntryIndexType,
+    TimestampType>;
+} // namespace logger
+```
+
+The ring buffer is interrupt-safe: `Logger::debug()` / `info()` etc. can be called from any interrupt priority level. The `run()` drain function must be called from a task context.
+
+## End-to-end example
+
+```cpp
+// main.cpp
+#include <logger/ComponentConfig.h>
+#include <logger/ComponentMapping.h>
+
+// ... macro tables as shown above ...
+
+static MyMappingType componentMapping(componentInfoTable, levelInfoTable, &::util::logger::MY_MODULE);
+static logger::ComponentConfig<3> componentConfig(componentMapping);
+
+// In a lifecycle component's run():
+void LoggerLifecycleComponent::run()
+{
+    componentConfig.start(myLoggerOutput);
+    transitionDone();
+}
+
+// Anywhere in the application:
+::util::logger::Logger::info(MY_MODULE, "System started, version %s", VERSION_STRING);
+```

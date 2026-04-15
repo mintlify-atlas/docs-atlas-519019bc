@@ -1,0 +1,552 @@
+---
+title: "estd utilities: optional, variant, bitset, function"
+description: "API reference for estd utility types: optional, variant, bitset, big_endian, function, none_t, uncopyable, constructor, and algorithm helpers."
+---
+
+Alongside its container types, `estd` provides a set of utility classes that cover common embedded patterns: optional return values, type-safe unions, bit manipulation, endian-safe integer storage, and lightweight callable wrappers. All types are stack-allocated and exception-free.
+
+---
+
+## estd::optional\<T\>
+
+**Header:** `estd/optional.h`
+
+A wrapper that holds a value of type `T` or nothing. The contained object is stored in aligned memory inside the `optional` itself — no heap allocation occurs. `estd::optional` mirrors the interface of `std::optional` (C++17) but works in C++14 codebases and without exceptions.
+
+A reference specialization `estd::optional<T&>` is also provided as a safer alternative to raw nullable pointers.
+
+```cpp
+template<typename T>
+class estd::optional;
+
+template<typename T>
+class estd::optional<T&>;   // reference specialization, no storage
+```
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `bool has_value() const` | True if a value is present |
+| `explicit operator bool() const` | Equivalent to `has_value()` |
+| `T& get()` | Returns reference to contained value; asserts if empty |
+| `T& operator*()` | Dereferences to contained value; asserts if empty |
+| `T* operator->()` | Pointer to contained value; asserts if empty |
+| `T value_or(T const& fallback) const` | Returns copy of value, or fallback if empty |
+| `constructor<T> emplace()` | Constructs in-place using placement-new; returns `constructor<T>` |
+| `void reset()` | Destroys value if present, marks optional as empty |
+| `optional& operator=(none_t)` | Resets to empty; `opt = estd::none;` |
+| `optional& operator=(T const&)` | Replaces or assigns value |
+
+### Usage example
+
+```cpp
+#include "estd/optional.h"
+#include "estd/none.h"
+
+estd::optional<uint32_t> findTimeout(uint8_t const channelId)
+{
+    if (channelId < 4U)
+    {
+        return 1000U;    // implicitly constructs optional with value
+    }
+    return estd::none;   // returns empty optional
+}
+
+auto result = findTimeout(2U);
+if (result.has_value())
+{
+    uint32_t t = result.get();  // t == 1000
+}
+
+// value_or for simple fallbacks:
+uint32_t t = findTimeout(99U).value_or(500U);  // t == 500
+```
+
+<Tabs>
+  <Tab title="estd::optional">
+    ```cpp
+    // estd::optional — no heap, works in C++14
+    estd::optional<Config> loadConfig();
+
+    auto cfg = loadConfig();
+    if (cfg)
+    {
+        applyConfig(*cfg);
+    }
+    ```
+  </Tab>
+  <Tab title="std::optional (C++17)">
+    ```cpp
+    // std::optional — equivalent, requires C++17
+    std::optional<Config> loadConfig();
+
+    auto cfg = loadConfig();
+    if (cfg)
+    {
+        applyConfig(*cfg);
+    }
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## estd::variant\<Ts...\>
+
+**Header:** `estd/variant.h`
+
+A type-safe discriminated union. The variant holds exactly one value from the list of types `Ts...` at any time. Storage is a properly aligned `uint8_t` array sized to the largest type in the list. The active type is tracked with an integer index, not a pointer.
+
+```cpp
+template<typename... Types>
+class estd::variant;
+```
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `size_t index() const` | Zero-based index of the currently active type |
+| `template<typename T> bool is() const` | True if T is the currently active type |
+| `template<typename T> T& get()` | Returns reference to active value; asserts if wrong type |
+| `template<typename T> T const& get() const` | Const overload of `get<T>()` |
+| `template<typename T> constructor<T> emplace()` | Destroys current value, sets active type to T, returns placement-new helper |
+| `template<typename T> variant& operator=(T const& rhs)` | Assigns a new value of type T |
+| `template<typename R, typename Visitor> R visit(Visitor& v) const` | Calls `v(value)` with the currently active type |
+| `bool operator==(variant const& rhs) const` | Equality: same index and value |
+| `bool operator<(variant const& rhs) const` | Ordering by index, then by value |
+| `template<typename T> static size_t index_of()` | Compile-time index of type T in the variant |
+
+### Free functions
+
+| Function | Description |
+|----------|-------------|
+| `holds_alternative<T>(v)` | Returns `v.is<T>()` |
+| `get<T>(v)` | Returns `v.get<T>()` |
+| `value_or_else<T>(v, f)` | Returns `v.get<T>()` if active, otherwise calls `f()` |
+| `visit<R>(visitor, v)` | Calls `visitor` with the active value, expecting return type R |
+
+### Usage example
+
+```cpp
+#include "estd/variant.h"
+
+using Result = estd::variant<uint32_t, bool, uint8_t>;
+
+Result r = 42U;    // active type is uint32_t
+
+if (r.is<uint32_t>())
+{
+    uint32_t val = r.get<uint32_t>();  // val == 42
+}
+
+r = false;  // now active type is bool
+
+// Visitor pattern:
+struct Printer
+{
+    void operator()(uint32_t v) const { /* print integer */ }
+    void operator()(bool v) const     { /* print bool */    }
+    void operator()(uint8_t v) const  { /* print byte */    }
+};
+
+Printer p;
+estd::visit<void>(p, r);
+```
+
+---
+
+## estd::bitset\<N\>
+
+**Header:** `estd/bitset.h`
+
+A fixed-size set of `N` bits with an interface matching `std::bitset`. For `N <= 64` bits, the implementation uses a single integral type as storage (zero overhead). For larger sizes, an array of `uint32_t` is used.
+
+```cpp
+template<size_t N>
+class estd::bitset;
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `N` | Number of bits |
+
+### Construction
+
+```cpp
+estd::bitset<8> flags;           // all bits zero
+estd::bitset<8> mask(0b10101010U); // from integer (N <= 64 only)
+```
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `size_t size() const` | Returns N |
+| `bitset& set()` | Sets all bits to 1 |
+| `bitset& set(size_t pos, bool value = true)` | Sets bit at pos to value |
+| `bitset& reset()` | Clears all bits to 0 |
+| `bitset& reset(size_t pos)` | Clears bit at pos |
+| `bool test(size_t pos) const` | Returns value of bit at pos |
+| `bool all() const` | True if all bits are 1 |
+| `bool any() const` | True if at least one bit is 1 |
+| `bool none() const` | True if all bits are 0 |
+| `bitset& flip()` | Inverts all bits |
+| `bitset& flip(size_t pos)` | Inverts bit at pos |
+| `size_t count()` | Number of set bits (popcount) |
+| `bool operator[](size_t pos) const` | Read access to bit |
+| `reference operator[](size_t pos)` | Writable reference to bit |
+| `value_type value() const` | Returns underlying integral value (for N ≤ 64) |
+| `void assign(value_slice const&)` | Bulk assignment from a slice of integral values |
+| `void from_bytes(slice<uint8_t const>)` | Load bits from a byte slice (endian-dependent) |
+
+### Bitwise operators
+
+`operator&=`, `operator|=`, `operator^=`, `operator>>=`, `operator<<=`, `operator~`
+
+### Usage example
+
+```cpp
+#include "estd/bitset.h"
+
+estd::bitset<16> status;
+
+status.set(3U);               // set bit 3
+status.set(7U);               // set bit 7
+
+bool active = status.test(3U); // true
+status.reset(3U);              // clear bit 3
+
+// Combine two bitsets.
+estd::bitset<16> mask(0x00FFU);
+estd::bitset<16> filtered = status & mask;
+
+// Count active bits.
+size_t count = filtered.count();
+```
+
+---
+
+## estd::big\_endian\<T, N\>
+
+**Header:** `estd/big_endian.h`
+
+A struct that stores an integer in big-endian byte order. Assigning a native integer serializes it into `N` bytes (most significant byte first); reading it back deserializes. This is particularly useful for CAN frames, Ethernet headers, and other wire protocols that specify big-endian encoding.
+
+```cpp
+template<typename T, uint32_t N = sizeof(T)>
+struct estd::big_endian;
+```
+
+### Template parameters
+
+| Parameter | Description |
+|-----------|-------------|
+| `T` | Underlying integer type (`uint8_t` through `uint64_t`, signed variants) |
+| `N` | Number of bytes to use for storage; must be `<= sizeof(T)`. Allows 3-byte (`be_uint24_t`) and 6-byte (`be_uint48_t`) fields |
+
+### Predefined type aliases
+
+| Alias | Type |
+|-------|------|
+| `be_uint16_t` | `big_endian<uint16_t>` |
+| `be_uint32_t` | `big_endian<uint32_t>` |
+| `be_uint64_t` | `big_endian<uint64_t>` |
+| `be_uint24_t` | `big_endian<uint32_t, 3>` |
+| `be_uint48_t` | `big_endian<uint64_t, 6>` |
+| `be_int16_t` | `big_endian<int16_t>` |
+| `be_int32_t` | `big_endian<int32_t>` |
+| `be_int64_t` | `big_endian<int64_t>` |
+
+### Key operations
+
+| Expression | Description |
+|------------|-------------|
+| `field = value` | Serializes native integer to big-endian bytes |
+| `T native = field` | Deserializes big-endian bytes to native integer |
+| `big_endian<T>::make(value)` | Static factory; creates and initializes in one call |
+| `field.bytes[i]` | Direct byte access to raw storage |
+
+### Free functions
+
+| Function | Description |
+|----------|-------------|
+| `T read_be<T>(uint8_t const* s)` | Reads sizeof(T) bytes from s as big-endian T |
+| `void write_be<T>(uint8_t* s, T value)` | Writes T to s in big-endian byte order |
+| `uint32_t read_be_24(uint8_t const* s)` | Reads a 24-bit big-endian value |
+| `void write_be_24(uint8_t* s, uint32_t value)` | Writes a 24-bit big-endian value |
+| `T read_be_bits<T>(uint8_t const*, size_t offset, size_t length)` | Reads arbitrary bit fields from a big-endian byte stream |
+| `void write_be_bits<T>(uint8_t*, T src, size_t offset, size_t length)` | Writes arbitrary bit fields to a big-endian byte stream |
+
+### Usage example
+
+```cpp
+#include "estd/big_endian.h"
+
+// Declare a CAN frame header with big-endian fields.
+struct CanHeader
+{
+    estd::be_uint32_t messageId;
+    estd::be_uint16_t length;
+};
+
+CanHeader hdr;
+hdr.messageId = 0x18FEF100U;  // serialized to 4 bytes, MSB first
+hdr.length    = 8U;
+
+// Read back.
+uint32_t id = hdr.messageId;  // native byte order
+
+// Read a 3-byte big-endian field from a raw buffer.
+uint8_t buf[] = {0x00, 0x01, 0x00};
+uint32_t val  = estd::read_be_24(buf);  // val == 256
+```
+
+---
+
+## estd::none\_t and estd::none
+
+**Header:** `estd/none.h`
+
+`none_t` is a sentinel type that implicitly converts to a default-constructed instance of any type. The global constant `estd::none` of type `none_t` is the idiomatic way to reset or "empty" an `estd::optional`.
+
+```cpp
+struct estd::none_t
+{
+    template<class T>
+    operator T() const { return T(); }
+};
+
+static none_t const estd::none;
+```
+
+### Usage example
+
+```cpp
+#include "estd/none.h"
+#include "estd/optional.h"
+
+estd::optional<uint32_t> opt(42U);
+opt = estd::none;   // resets the optional to empty
+```
+
+---
+
+## estd::uncopyable
+
+**Header:** `estd/uncopyable.h`
+
+A base class that deletes the copy constructor and copy-assignment operator, preventing unintentional copies of resource-owning types. Inherit privately from `estd::uncopyable` to enforce non-copyability.
+
+```cpp
+class estd::uncopyable
+{
+    uncopyable(uncopyable const&)            = delete;
+    uncopyable& operator=(uncopyable const&) = delete;
+protected:
+    uncopyable() = default;
+};
+```
+
+The header also provides the `UNCOPYABLE(T)` macro for types that cannot use inheritance (e.g., those with `final` bases).
+
+### Usage example
+
+```cpp
+#include "estd/uncopyable.h"
+
+class SerialPort : estd::uncopyable
+{
+public:
+    explicit SerialPort(uint8_t port);
+    void write(estd::slice<uint8_t const> data);
+};
+
+// SerialPort a = b;  // compile error — copy is deleted
+```
+
+---
+
+## estd::constructor\<T\>
+
+**Header:** `estd/constructor.h`
+
+A placement-new helper returned by `emplace_back()`, `emplace()`, `object_pool::allocate()`, and similar methods. It holds a pointer to pre-allocated memory and constructs a `T` into it when you call `.construct(args...)`. This enables constructing types that lack default constructors directly inside containers.
+
+```cpp
+template<class T>
+class estd::constructor;
+```
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `T& construct(Args&&... args)` | Placement-new; forwards args to T's constructor |
+| `bool has_memory() const` | True if the constructor holds a valid memory pointer |
+| `uint8_t* release()` | Returns the underlying raw pointer (deprecated) |
+
+### Usage example
+
+```cpp
+#include "estd/constructor.h"
+#include "estd/vector.h"
+
+struct Socket
+{
+    Socket(uint8_t port, uint32_t timeout);
+    // no default constructor
+};
+
+estd::declare::vector<Socket, 4> sockets;
+
+// emplace_back() allocates the slot; construct() initializes it.
+sockets.emplace_back().construct(80U, 5000U);
+```
+
+---
+
+## Algorithm utilities
+
+**Header:** `estd/algorithm.h`
+
+Constexpr-friendly `min`/`max` and range-query predicates, plus unary comparison functors.
+
+### Functions
+
+| Function | Description |
+|----------|-------------|
+| `constexpr T min(T lhs, T rhs)` | Returns the smaller of two values |
+| `constexpr T max(T lhs, T rhs)` | Returns the larger of two values |
+| `constexpr T min(T a, T b, Ts... rest)` | Variadic min over multiple values |
+| `constexpr T max(T a, T b, Ts... rest)` | Variadic max over multiple values |
+| `void swap(T& a, T& b)` | Swaps two values |
+| `bool all_of(first, last, pred)` | True if pred returns true for every element |
+| `bool any_of(first, last, pred)` | True if pred returns true for at least one element |
+| `bool none_of(first, last, pred)` | True if pred returns false for all elements |
+
+### Compile-time helpers
+
+| Template | Description |
+|----------|-------------|
+| `maximum<T, a, b>::value` | Compile-time max of two integral constants |
+| `minimum<T, a, b>::value` | Compile-time min of two integral constants |
+
+### Unary functor types
+
+| Type | Description |
+|------|-------------|
+| `estd::equals<T>` | `operator()` returns true if argument equals the stored value |
+| `estd::not_equals<T>` | Inverse of `equals` |
+| `estd::greater1<T>` | Returns true if argument is greater than stored value |
+| `estd::less1<T>` | Returns true if argument is less than stored value |
+
+### Usage example
+
+```cpp
+#include "estd/algorithm.h"
+
+constexpr uint32_t TIMEOUT = estd::max(100U, 250U);  // 250
+
+estd::declare::vector<uint8_t, 8> buf = {1, 2, 3, 4, 5};
+
+bool allPositive = estd::all_of(buf.begin(), buf.end(),
+    estd::greater1<uint8_t>(0U));  // true
+```
+
+---
+
+## estd::function\<R(Ps...)\>
+
+**Header:** `estd/functional.h`
+
+A lightweight callable wrapper that stores either a free function pointer or a bound member function. Unlike `std::function`, it does not allocate and has a fixed, known size. It is a simple two-pointer struct: one for the trampoline function and one for the object context.
+
+```cpp
+template<typename R, typename... Ps>
+struct estd::function<R(Ps...)>;
+```
+
+### Factory methods
+
+| Method | Description |
+|--------|-------------|
+| `function::create<F>()` | Wraps a free function `F` |
+| `function::create<T, &T::method>(T& obj)` | Wraps a non-const member function |
+| `function::create<T, &T::method>(T const& obj)` | Wraps a const member function |
+| `make_function(functor)` | Deduces signature and wraps a callable object's `operator()` |
+
+### Key methods
+
+| Method | Description |
+|--------|-------------|
+| `R operator()(Ps... args) const` | Invokes the wrapped callable |
+| `bool has_value() const` | True if bound to a non-empty target |
+| `explicit operator bool() const` | Equivalent to `has_value()` |
+| `bool operator==(function const&) const` | True if both wrap the same target |
+
+### Helper types
+
+| Type | Description |
+|------|-------------|
+| `estd::closure<R(Ps...)>` | Binds a `function` together with all its arguments; call with `operator()()` |
+| `estd::binder1st<R(B, Ps...)>` | Binds the first argument of a function; remaining args passed at call site |
+| `bind_all(f, args...)` | Creates a `closure` from a function and all its arguments |
+| `bind1st(f, b)` | Creates a `binder1st` with the first argument pre-bound |
+
+### Usage example
+
+```cpp
+#include "estd/functional.h"
+
+class CanDriver
+{
+public:
+    void onReceive(uint32_t id, uint8_t dlc) { /* ... */ }
+};
+
+using RxCallback = estd::function<void(uint32_t, uint8_t)>;
+
+CanDriver driver;
+RxCallback cb = RxCallback::create<CanDriver, &CanDriver::onReceive>(driver);
+
+cb(0x100U, 8U);  // calls driver.onReceive(0x100, 8)
+
+// Free function:
+void handleError(uint32_t code) { /* ... */ }
+RxCallback errCb = RxCallback::create<&handleError>();
+```
+
+---
+
+## Type traits and type utilities
+
+### estd/type_traits.h
+
+Re-exports commonly used traits from `<type_traits>` and adds embedded-specific helpers.
+
+| Type / Function | Description |
+|-----------------|-------------|
+| `estd::aligned_mem<T>` | Aligned storage for a single T; `uint8_t data[sizeof(T)]` with correct alignment |
+| `estd::make_signed<T>::type` | Signed version of integral type T |
+| `estd::make_unsigned<T>::type` | Unsigned version of integral type T |
+| `estd::is_same<T,U>` | Alias for `std::is_same` |
+| `estd::is_base_of<B,D>` | Alias for `std::is_base_of` |
+| `estd::true_type` / `estd::false_type` | Integral constant booleans |
+
+### estd/type_utils.h
+
+Low-level casting utilities used throughout the container implementations. Prefer using container APIs rather than calling these directly.
+
+| Function | Description |
+|----------|-------------|
+| `type_utils<T>::cast_to_type(uint8_t*, size_t idx)` | Reinterprets raw bytes at offset as T* |
+| `type_utils<T>::cast_const_to_type(uint8_t const*, size_t)` | Const overload |
+| `type_utils<T>::destroy(uint8_t*, size_t idx)` | Calls T's destructor at index |
+| `underlying_type_t<Enum>` | Alias for `std::underlying_type<Enum>::type` |
+| `to_underlying(e)` | Casts enum to its underlying integer type |
+| `integer_from_pointer(p)` | Converts a pointer to `uintptr_t` |
+| `pointer_from_integer<P>(addr)` | Converts `uintptr_t` back to a typed pointer |

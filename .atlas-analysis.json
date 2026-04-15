@@ -1,0 +1,129 @@
+{
+  "projectType": "framework",
+  "projectName": "Eclipse OpenBSW",
+  "projectDescription": "An open-source C++ software SDK and framework for building professional automotive embedded software on microcontrollers, with support for POSIX and S32K148 platforms.",
+  "theme": "aspen",
+  "primaryColor": "#1B4F8A",
+  "lightColor": "#2E6DB4",
+  "darkColor": "#0D2E52",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "getting-started/posix-setup",
+              "getting-started/s32k148-setup"
+            ]
+          },
+          {
+            "group": "Platforms",
+            "pages": [
+              "platforms/posix",
+              "platforms/s32k148"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/lifecycle",
+              "concepts/async",
+              "concepts/logging",
+              "concepts/console-commands"
+            ]
+          },
+          {
+            "group": "Communication",
+            "pages": [
+              "communication/can",
+              "communication/uds",
+              "communication/ethernet"
+            ]
+          },
+          {
+            "group": "Storage & Safety",
+            "pages": [
+              "features/storage",
+              "features/functional-safety"
+            ]
+          },
+          {
+            "group": "Developer Guide",
+            "pages": [
+              "contributing/guidelines",
+              "contributing/testing",
+              "contributing/contributing"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Module Reference",
+        "groups": [
+          {
+            "group": "BSW Modules",
+            "pages": [
+              "modules/async",
+              "modules/lifecycle",
+              "modules/logger",
+              "modules/transport",
+              "modules/uds",
+              "modules/storage",
+              "modules/cpp2can",
+              "modules/cpp2ethernet"
+            ]
+          },
+          {
+            "group": "Standard Library (estd)",
+            "pages": [
+              "modules/estd-overview",
+              "modules/estd-containers",
+              "modules/estd-utilities"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Application Lifecycle Management with run-level ordering",
+    "FreeRTOS-based async task contexts via asyncFreeRtos",
+    "CAN bus communication (SocketCAN on POSIX, hardware CAN on S32K148)",
+    "UDS/DoCAN diagnostics over CAN",
+    "Ethernet support with TCP/UDP (lwIP integration)",
+    "Persistent storage with EEPROM and Flash-EEPROM emulation",
+    "Structured diagnostic logging per software component",
+    "Interactive console for development and debugging",
+    "Modular, composable BSW library design",
+    "Functional safety support"
+  ],
+  "publicApiSurface": [
+    "lifecycle::LifecycleManager",
+    "lifecycle::LifecycleComponent",
+    "lifecycle::AsyncLifecycleComponent",
+    "lifecycle::SingleContextLifecycleComponent",
+    "async::IRunnable",
+    "async::execute()",
+    "can::AbstractCANTransceiver",
+    "can::CANFrame",
+    "can::ICANFrameListener",
+    "uds::AbstractDiagJob",
+    "storage::IStorage",
+    "storage::StorageJob",
+    "storage::MappingStorage",
+    "storage::QueuingStorage",
+    "storage::EepStorage",
+    "logger::Logger",
+    "console::Console",
+    "estd::vector",
+    "estd::array",
+    "estd::optional",
+    "estd::variant",
+    "estd::forward_list",
+    "estd::object_pool"
+  ]
+}

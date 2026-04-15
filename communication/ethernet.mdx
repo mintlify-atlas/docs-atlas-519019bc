@@ -1,0 +1,365 @@
+---
+title: "Ethernet Networking in Eclipse OpenBSW SDK"
+description: "lwIP TCP/UDP sockets, DoIP diagnostics, and EthernetSystem in OpenBSW. Covers POSIX TAP interface and S32K148 TJA1101 PHY targets with DoIpServerSystem."
+---
+
+Eclipse OpenBSW includes a full Ethernet networking stack built on lwIP, wrapped by the `cpp2ethernet` library. The same `EthernetSystem` lifecycle component manages network interface initialization, link status polling, and periodic lwIP timer processing on both the POSIX platform (using a Linux TAP interface) and the NXP S32K148 evaluation board (using a TJA1101 automotive Ethernet PHY). On top of the IP stack, the `DoIpServerSystem` exposes UDS diagnostics over TCP using the DoIP protocol (ISO 13400-2:2012).
+
+## Platform overview
+
+<Tabs>
+  <Tab title="POSIX (TAP interface)">
+    On Linux, the reference application binds to a `tap0` TUN/TAP virtual network interface. This simulates an Ethernet connection in software, allowing full TCP/UDP testing without any hardware.
+
+    - Static IP: **192.168.0.201**
+    - Interface: `tap0`
+    - Setup script: `tools/enet/bring-up-ethernet.sh`
+
+    <Note>
+      The TAP interface requires `sudo` permission to create. If you still have `vcan0` active from CAN testing, it does not conflict with `tap0`.
+    </Note>
+  </Tab>
+  <Tab title="S32K148 (TJA1101 PHY)">
+    On the S32K148 evaluation board, Ethernet is provided by connecting a TJA1101 automotive Ethernet (100Base-T1) daughter board to the main development board. A media converter is required to bridge 100Base-T1 to standard Ethernet for PC connectivity.
+
+    - Static IP: **192.168.0.200**
+    - PHY: TJA1101, configured as **master mode** (remove the jumper)
+    - PC Ethernet port: static IP `192.168.0.1`, subnet `255.255.255.0`
+
+    <Warning>
+      On some S32K148 board revisions, Ethernet does not work by default because a resistor must be depopulated first. Refer to the known issues section of the OpenBSW hardware documentation.
+    </Warning>
+  </Tab>
+</Tabs>
+
+## Setting up the Ethernet interface
+
+<Steps>
+  <Step title="Build the reference application for your target">
+    Follow the POSIX or S32K148 build instructions in the OpenBSW setup guide.
+  </Step>
+  <Step title="Bring up the network interface">
+    <Tabs>
+      <Tab title="POSIX">
+        ```bash
+        # From the OpenBSW root directory
+        ./tools/enet/bring-up-ethernet.sh
+        ```
+
+        Then run the application:
+
+        ```bash
+        build/posix/executables/referenceApp/application/Release/app.referenceApp.elf
+        ```
+      </Tab>
+      <Tab title="S32K148">
+        1. Connect the TJA1101 daughter board to the S32K148 development board.
+        2. Connect the TJA1101 to your PC via a 100Base-T1 media converter.
+        3. Set your PC's Ethernet port to static IP `192.168.0.1`, subnet `255.255.255.0`.
+        4. Flash the S32K148 application binary.
+
+        If the POSIX `tap0` interface is still active, remove it first:
+
+        ```bash
+        sudo ip tuntap del dev tap0 mode tap
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+  <Step title="Verify connectivity with ping">
+    ```bash
+    # POSIX target
+    ping 192.168.0.201
+
+    # S32K148 target
+    ping 192.168.0.200
+    ```
+
+    A successful ping confirms the network layer is working.
+  </Step>
+  <Step title="Install Wireshark for traffic inspection (optional)">
+    ```bash
+    sudo apt install wireshark
+    ```
+
+    Open Wireshark and select the `tap0` (POSIX) or the PC Ethernet interface (S32K148) to monitor all Ethernet traffic including DoIP sessions.
+  </Step>
+</Steps>
+
+## `EthernetSystem` lifecycle component
+
+`EthernetSystem` (in `executables/referenceApp/application/include/systems/EthernetSystem.h`) owns the lwIP network interfaces and drives the lwIP timer and receive processing from an async task scheduled at 1 ms.
+
+```cpp
+// executables/referenceApp/application/include/systems/EthernetSystem.h
+
+class EthernetSystem
+: public ::lifecycle::AsyncLifecycleComponent
+{
+public:
+    explicit EthernetSystem(
+        ::async::ContextType context,
+        ::ethernet::IEthernetDriverSystem& ethernetSystem);
+
+    void init()     override;
+    void run()      override;
+    void shutdown() override;
+    void execute()  override;
+
+    ::ethernet::IEthernetDriverSystem& ethernetDriverSystem;
+    Netifs<::ethX::NUM_NETIFS>         netifs;
+};
+```
+
+The `execute()` method is called every 1 ms and performs three recurring tasks:
+
+```cpp
+// executables/referenceApp/application/src/systems/EthernetSystem.cpp
+
+void EthernetSystem::execute()
+{
+    // Every 1 ms: drain the receive packet buffer queue into lwIP
+    ::lwiputils::processPbufQueue(
+        ethernetDriverSystem.getRx(), netifs.netifs, netifs.vlanIds);
+
+    if (_executeCounter % 10 == 0)
+    {
+        // Every 10 ms: check and update physical link status
+        for (size_t i = 0; i < netifs.netifStates.size(); ++i)
+        {
+            bool const link = ethernetDriverSystem.getLinkStatus(netifs.ports[i]);
+            if (link != netifs.linkStatus[i])
+            {
+                netifs.linkStatus[i] = link;
+                ::lwipnetif::onLinkStatusChanged(netifs.linkStatus[i], netifs.netifs[i]);
+            }
+        }
+    }
+    if (_executeCounter % 50 == 0)
+    {
+        // Every 50 ms: run lwIP internal timers (ARP, TCP keepalive, etc.)
+        sys_check_timeouts();
+    }
+    ++_executeCounter;
+}
+```
+
+During `init()`, lwIP is initialised and all network interfaces are configured with static IPv4 addresses. During `run()`, the interfaces are started and the 1 ms periodic task is scheduled.
+
+## TCP and UDP socket abstractions (`cpp2ethernet`)
+
+The `cpp2ethernet` library (in `libs/bsw/cpp2ethernet/`) provides hardware-independent socket interfaces. For lwIP targets, `lwipSocket` provides concrete implementations.
+
+### TCP server sockets
+
+`AbstractServerSocket` (in `libs/bsw/cpp2ethernet/include/tcp/socket/AbstractServerSocket.h`) is the base class for listening TCP sockets:
+
+```cpp
+// libs/bsw/cpp2ethernet/include/tcp/socket/AbstractServerSocket.h
+
+class AbstractServerSocket
+{
+public:
+    // Construct with port and a listener that provides AbstractSocket objects
+    AbstractServerSocket(uint16_t port, ISocketProvidingConnectionListener& listener);
+
+    uint16_t getLocalPort() const { return _port; }
+
+    // Start accepting connections on the configured port
+    virtual bool accept() = 0;
+
+    // Bind to a specific local IP address and port
+    virtual bool bind(ip::IPAddress const& localIpAddress, uint16_t port) = 0;
+
+    virtual void close()        = 0;
+    virtual bool isClosed() const = 0;
+};
+```
+
+`ISocketProvidingConnectionListener::getSocket()` is called for each incoming connection to obtain a pre-allocated `AbstractSocket` object. If `nullptr` is returned, the connection is refused. On success, `connectionAccepted()` is called with the bound socket.
+
+### UDP datagram sockets
+
+`AbstractDatagramSocket` (in `libs/bsw/cpp2ethernet/include/udp/socket/AbstractDatagramSocket.h`) models a UDP endpoint:
+
+```cpp
+// libs/bsw/cpp2ethernet/include/udp/socket/AbstractDatagramSocket.h
+
+class AbstractDatagramSocket
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        UDP_SOCKET_OK,
+        UDP_SOCKET_NOT_OK,
+        UDP_SOCKET_NO_DATA_LISTENER
+    };
+
+    // Bind to a local port (pass nullptr for IP to bind all interfaces)
+    virtual ErrorCode bind(ip::IPAddress const* pIpAddress, uint16_t port) = 0;
+
+    // Send a raw byte span
+    virtual ErrorCode send(::etl::span<uint8_t const> const& data) = 0;
+
+    // Send a DatagramPacket (includes destination address)
+    virtual ErrorCode send(DatagramPacket const& packet) = 0;
+
+    // Read received bytes (call from IDataListener::dataReceived())
+    virtual size_t read(uint8_t* buffer, size_t n) = 0;
+
+    virtual void close() = 0;
+    virtual bool isClosed()   const = 0;
+    virtual bool isBound()    const = 0;
+    virtual bool isConnected() const = 0;
+
+    // Register a callback for data arrival
+    void setDataListener(IDataListener* pListener);
+};
+```
+
+### Echo server example (TCP)
+
+The reference application includes a TCP echo server on port **49555** and a UDP echo server on port **49444**. To test:
+
+<CodeGroup>
+
+```bash Test TCP echo (telnet)
+# POSIX
+telnet 192.168.0.201 49555
+
+# S32K148
+telnet 192.168.0.200 49555
+# Type a message, press Enter — it echoes back.
+# Exit: Ctrl+] then type quit
+```
+
+```bash Test UDP echo (ncat)
+# POSIX
+ncat -u 192.168.0.201 49444
+
+# S32K148
+ncat -u 192.168.0.200 49444
+# Type a message, press Enter — it echoes back.
+# Exit: Ctrl+C
+```
+
+</CodeGroup>
+
+### Bandwidth testing with iperf
+
+The reference application also includes a basic iperf server (iperf version 2) for TCP and UDP throughput measurement:
+
+```bash
+sudo apt install iperf   # iperf2, version 2.1.5 tested
+```
+
+<CodeGroup>
+
+```bash TCP throughput (POSIX)
+iperf -c 192.168.0.201 -w 2739 -l 1459 -t 5
+```
+
+```bash UDP throughput (POSIX)
+iperf -c 192.168.0.201 -u -l 1000 -b 10M -t 5
+```
+
+```bash TCP throughput (S32K148)
+iperf -c 192.168.0.200 -w 2739 -l 1459 -t 5
+```
+
+```bash UDP throughput (S32K148)
+iperf -c 192.168.0.200 -u -l 1000 -b 10M -t 5
+```
+
+</CodeGroup>
+
+## DoIP: diagnostics over IP (`DoIpServerSystem`)
+
+`DoIpServerSystem` (in `executables/referenceApp/application/include/systems/DoIpServerSystem.h`) implements a DoIP server (ISO 13400-2 version 2). It uses lwIP TCP and UDP sockets from `lwipSocket` and registers a `DoIpServerTransportLayer` with `TransportSystem`, making the Ethernet path a peer to the CAN/DoCAN path for UDS messages.
+
+```cpp
+// executables/referenceApp/application/include/systems/DoIpServerSystem.h
+
+class DoIpServerSystem
+: public ::lifecycle::AsyncLifecycleComponent
+{
+public:
+    DoIpServerSystem(
+        ::transport::ITransportSystem& transportSystem,
+        ::ip::NetworkInterfaceConfigRegistry& netIfCfgReg,
+        ::async::ContextType asyncContext,
+        uint8_t busId,
+        uint16_t doipLogicalAddress,
+        ::etl::span<uint8_t const, MAC_LENGTH> macAddress,
+        ::ip::IPAddress const& vehicleAnnouncementAddress);
+
+    void init()     override;
+    void run()      override;
+    void shutdown() override;
+
+    ::transport::AbstractTransportLayer* transportLayer();
+
+private:
+    // Up to 5 simultaneous DoIP TCP connections
+    static constexpr uint8_t maxConnectionCount = 5;
+
+    DoIpServerSocketHandlerType              _socketHandler;
+    DoIpServerTransportConnectionPoolType    _transportConnectionPool;
+    DoIpServerTransportLayerType             _transportLayer;
+    DoIpServerVehicleIdentificationService   _vehicleIdentificationService;
+};
+```
+
+The vehicle identification service responds to DoIP Vehicle Identification Requests over UDP, enabling automatic ECU discovery. TCP connections on the standard DoIP port handle routing activation and diagnostic message forwarding.
+
+### Sending a UDS request over DoIP
+
+```bash
+# POSIX target — read DID 0xCF01 via DoIP
+udstool read \
+  --eth \
+  --host 192.168.0.201 \
+  --ecu 002a \
+  --source ef1 \
+  --did cf01
+```
+
+```bash
+# S32K148 target
+udstool read \
+  --eth \
+  --host 192.168.0.200 \
+  --ecu 002a \
+  --source ef1 \
+  --did cf01
+```
+
+Expected output:
+
+```
+62cf01010200022202160f0100006d2f0000010600008fe0000001
+<PositiveResponse: [ReadDataByIdentifier] - 26 data bytes at ...>
+```
+
+<Tip>
+  `--ecu 002a` is the ECU's logical address (CAN ID `0x02A`). `--source ef1` is the tester's logical address. Both must match the values configured in `DoIpServerSystem` and `DoCanSystem` in the reference application.
+</Tip>
+
+## Running automated Ethernet tests
+
+Functional tests for Ethernet are implemented with pytest:
+
+```bash
+# From the OpenBSW root directory
+# See test/pyTest/README.md for full setup instructions
+pytest test/pyTest/enet/test_ethernet.py
+```
+
+<CardGroup cols={2}>
+  <Card title="CAN bus communication" icon="car" href="/communication/can">
+    Understand the AbstractCANTransceiver interface, filters, and the SocketCanTransceiver for POSIX testing.
+  </Card>
+  <Card title="UDS diagnostics" icon="stethoscope" href="/communication/uds">
+    Learn how DoCAN and DoIP both feed into the same UDS AbstractDiagJob tree for diagnostic handling.
+  </Card>
+</CardGroup>

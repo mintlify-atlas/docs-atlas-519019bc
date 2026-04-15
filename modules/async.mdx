@@ -1,0 +1,250 @@
+---
+title: "async module — task execution context API reference"
+description: "OpenBSW async module API: IRunnable, ContextType, execute(), schedule(), scheduleAtFixedRate(), MemberCall, and FreeRTOS task context mapping."
+---
+
+The `async` module is the portability layer for all deferred and periodic work in OpenBSW. Rather than calling OS-specific APIs directly, components post work items called *runnables* into named *execution contexts*. The underlying RTOS adapter — FreeRTOS, ThreadX, or a test stub — receives those posts and dispatches them in the correct task without the application knowing which OS is running.
+
+## Core concepts
+
+| Concept | Type alias | Description |
+|---|---|---|
+| Context | `async::ContextType` (`uint8_t`) | Identifies one sequential execution environment (typically one RTOS task). `CONTEXT_INVALID = 0xFF` means "no context". |
+| Runnable | `async::RunnableType` (`IRunnable`) | Any object exposing `void execute()`. The scheduler calls this when the context processes the item. |
+| Timeout | `async::TimeoutType` | Stores the timer state for `schedule()` and `scheduleAtFixedRate()`. Cancel with `timeout.cancel()`. |
+| Time unit | `async::TimeUnitType` | `TimeUnit::MICROSECONDS` (1), `TimeUnit::MILLISECONDS` (1000), `TimeUnit::SECONDS` (1000000). |
+
+## Free functions — `async/Async.h`
+
+All three functions are **non-blocking**. They enqueue work into the target context's queue and return immediately.
+
+```cpp
+namespace async
+{
+// Execute runnable immediately in context.
+void execute(ContextType context, RunnableType& runnable);
+
+// Execute runnable once after `delay` time units.
+void schedule(
+    ContextType context,
+    RunnableType& runnable,
+    TimeoutType& timeout,
+    uint32_t delay,
+    TimeUnitType unit);
+
+// Execute runnable repeatedly every `period` time units.
+void scheduleAtFixedRate(
+    ContextType context,
+    RunnableType& runnable,
+    TimeoutType& timeout,
+    uint32_t period,
+    TimeUnitType unit);
+} // namespace async
+```
+
+### Parameter reference
+
+| Parameter | Type | Description |
+|---|---|---|
+| `context` | `ContextType` | Destination execution context (task index). |
+| `runnable` | `RunnableType&` | Object whose `execute()` is invoked. Must outlive the call. |
+| `timeout` | `TimeoutType&` | Timer storage; one `TimeoutType` per scheduled item. |
+| `delay` / `period` | `uint32_t` | Duration in `unit` units. |
+| `unit` | `TimeUnitType` | `TimeUnit::MICROSECONDS`, `MILLISECONDS`, or `SECONDS`. |
+
+## `IRunnable` interface — `async/IRunnable.h`
+
+`async::RunnableType` is a typedef for `async::IRunnable`. Inherit from it to create a schedulable unit of work:
+
+```cpp
+namespace async
+{
+class IRunnable : public QueueNode<IRunnable>
+{
+public:
+    virtual void execute() = 0;
+
+protected:
+    IRunnable& operator=(IRunnable const&) = default;
+};
+} // namespace async
+```
+
+**Usage:**
+
+```cpp
+#include <async/Async.h>
+
+class MyTask : public ::async::IRunnable
+{
+public:
+    void execute() override
+    {
+        // work runs inside the target context
+    }
+};
+
+static MyTask task;
+static ::async::TimeoutType timeout;
+
+void start(::async::ContextType ctx)
+{
+    // one-shot: run once immediately
+    ::async::execute(ctx, task);
+
+    // one-shot: run once after 500 ms
+    ::async::schedule(ctx, task, timeout, 500, ::async::TimeUnit::MILLISECONDS);
+
+    // periodic: run every 1 s
+    ::async::scheduleAtFixedRate(ctx, task, timeout, 1, ::async::TimeUnit::SECONDS);
+}
+```
+
+## `MemberCall` — adapting non-runnable classes
+
+`async::MemberCall<Handler, handleFunc>` wraps a member function of a class that does **not** inherit from `IRunnable`, so it can be passed to `execute()` / `schedule()` / `scheduleAtFixedRate()`:
+
+```cpp
+// async/util/MemberCall.h
+namespace async
+{
+template<typename Handler, void (Handler::*handleFunc)()>
+class MemberCall : public RunnableType
+{
+public:
+    explicit MemberCall(Handler& handler) : _handler(handler) {}
+
+private:
+    void execute() override { (_handler.*handleFunc)(); }
+
+    Handler& _handler;
+};
+} // namespace async
+```
+
+**Usage:**
+
+```cpp
+#include <async/Async.h>
+#include <async/util/MemberCall.h>
+
+class SensorReader
+{
+public:
+    void poll() { /* read sensor */ }
+
+    ::async::MemberCall<SensorReader, &SensorReader::poll> pollCall{*this};
+};
+
+static SensorReader reader;
+static ::async::TimeoutType pollTimeout;
+
+void startPolling(::async::ContextType ctx)
+{
+    ::async::scheduleAtFixedRate(
+        ctx, reader.pollCall, pollTimeout, 10, ::async::TimeUnit::MILLISECONDS);
+}
+```
+
+## `async::Function` — delegate-based runnables
+
+`async::Function` wraps an `etl::delegate` (a free function or lambda-equivalent) as a runnable. Use `util/Call.h`:
+
+```cpp
+#include <async/Async.h>
+
+static ::async::TimeoutType heartbeatTimeout;
+
+void heartbeat()
+{
+    // called periodically
+}
+
+void startHeartbeat(::async::ContextType ctx)
+{
+    ::async::Function hb(heartbeat);
+    ::async::scheduleAtFixedRate(ctx, hb, heartbeatTimeout, 1, ::async::TimeUnit::SECONDS);
+}
+```
+
+## FreeRTOS mapping — `asyncFreeRtos`
+
+When targeting FreeRTOS, each `ContextType` integer maps to a `TaskContext<FreeRtosAdapter>` instance. The key types provided by `asyncFreeRtos/include/async/Types.h` are:
+
+```cpp
+namespace async
+{
+using RunnableType       = IRunnable;
+using ContextType        = uint8_t;          // 0xFF = CONTEXT_INVALID
+using LockType           = Lock;             // suspends all interrupts
+using ModifiableLockType = ModifiableLock;
+
+ContextType const CONTEXT_INVALID = 0xFFU;
+
+struct TimeoutType : public ::timer::Timeout
+{
+    void cancel();
+    void expired() override;
+
+    IRunnable* _runnable;
+    ContextType _context;
+};
+
+struct TimeUnit
+{
+    enum Type
+    {
+        MICROSECONDS = 1,
+        MILLISECONDS = 1000,
+        SECONDS      = 1000000
+    };
+};
+} // namespace async
+```
+
+`TaskContext<Binding>` manages a FreeRTOS task and its associated timer. The context integer is assigned during `createTask()`:
+
+```cpp
+// asyncFreeRtos/include/async/TaskContext.h (excerpt)
+template<class Binding>
+class TaskContext : public EventDispatcher<2U, LockType>
+{
+public:
+    void createTask(
+        ContextType context,
+        StaticTask_t& task,
+        char const* name,
+        UBaseType_t priority,
+        StackType const& stack,
+        TaskFunctionType taskFunction);
+
+    void execute(RunnableType& runnable);
+    void schedule(RunnableType& runnable, TimeoutType& timeout,
+                  uint32_t delay, TimeUnitType unit);
+    void scheduleAtFixedRate(RunnableType& runnable, TimeoutType& timeout,
+                             uint32_t period, TimeUnitType unit);
+    void cancel(TimeoutType& timeout);
+};
+```
+
+### Context lifecycle
+
+1. **Boot**: a `TaskContext` is constructed statically and `createTask()` is called, spawning the FreeRTOS task.
+2. **Scheduling**: `async::execute()` / `async::schedule()` / `async::scheduleAtFixedRate()` resolve the `ContextType` integer to the matching `TaskContext` and call its methods.
+3. **Dispatch loop**: the FreeRTOS task runs `dispatch()`, which blocks on `xTaskNotifyWait` until a runnable or timer event arrives, then drains the runnable queue.
+4. **Shutdown**: `stopDispatch()` sets a stop-event flag; the dispatch loop exits on the next iteration.
+
+## Locking
+
+`async::LockType` (RAII scoped lock) and `async::ModifiableLockType` (manually lockable/unlockable) are provided for protecting shared state. On FreeRTOS both types suspend all interrupts for the duration of the lock. Use sparingly; interrupt suspension degrades real-time performance.
+
+```cpp
+{
+    ::async::LockType lock; // interrupts suspended here
+    // critical section
+}                           // interrupts restored
+```
+
+## Porting to a new platform
+
+Provide an `AdapterType` that maps the `TaskContext` template binding. The adapter must define `getHigherPriorityTaskWoken()` and `WAIT_EVENTS_TICK_COUNT`. All application-level code remains unchanged because it only ever calls `async::execute()`, `async::schedule()`, and `async::scheduleAtFixedRate()`.

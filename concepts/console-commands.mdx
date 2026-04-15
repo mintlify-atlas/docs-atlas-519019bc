@@ -1,0 +1,274 @@
+---
+title: "Eclipse OpenBSW: Console Commands and Custom Extensions"
+description: "Explore the built-in console, access it on POSIX and S32K148, use commands like lc and logger, and add your own GroupCommand implementations."
+---
+
+Eclipse OpenBSW includes a full interactive console that accepts typed commands and interleaves their output with the application's log stream. It is available from the moment the application starts: on the POSIX platform you type directly in the shell that launched the binary; on the S32K148EVB you connect a serial terminal to the UART port. Press **Return** to get the `>` prompt, then type `help` to see every registered command.
+
+## Accessing the console
+
+<Tabs>
+  <Tab title="POSIX">
+    Run the reference application in your terminal. The console shares standard I/O with the shell:
+
+    ```bash
+    ./referenceApp
+    ```
+
+    Press **Return** to display the prompt, then type commands:
+
+    ```bash
+    >
+    > help
+    can   - Can system.
+    ...
+    ```
+
+    Log output and command output both appear in the same terminal window, interleaved in real time.
+  </Tab>
+  <Tab title="S32K148EVB">
+    Connect a USB-to-serial adapter to the UART pins configured in `bsp/uart/UartConfig.h`. Open a terminal emulator (for example, `minicom` or PuTTY) at the matching baud rate. The console behaves identically to POSIX once connected.
+  </Tab>
+</Tabs>
+
+## Built-in commands
+
+The `help` output differs between platforms because some commands (ADC, PWM, digital I/O) only exist on hardware targets.
+
+<Tabs>
+  <Tab title="POSIX">
+    ```bash
+    > help
+    can        - Can system.
+      info     - print bus info
+      send     - send frame: id data[8]
+    help       - Show all commands or specific help for a command given as parameter.
+    lc         - lifecycle command
+      reboot   - reboot the system
+      poweroff - poweroff the system
+      level    - switch to level
+      udef     - forces an undefined instruction exception
+      pabt     - forces a prefetch abort exception
+      dabt     - forces a data abort exception
+      assert   - forces an assert
+    logger     - logger settings
+      level    - get/set levels. Usage: logger level [<component>] [<new_level>]
+    stats      - lifecycle statistics command
+      cpu      - prints CPU statistics
+      stack    - prints stack statistics
+      all      - prints all statistics
+    ok
+    ```
+  </Tab>
+  <Tab title="S32K148EVB">
+    ```bash
+    > help
+    adc         - Adc Console
+      all       - Print All Adc
+      get       - startChannel ChannelNr [stopChannel ChannelNr]
+      allx      - all scaled adc
+    can         - Can system.
+      info      - print bus info
+      send      - send frame: id data[8]
+    help        - Show all commands or specific help for a command given as parameter.
+    in          - inputs console
+      all       - print all inputs, verbose output
+      get       - get input value (param: <input-id>)
+      allx      - all inputs
+    lc          - lifecycle command
+      reboot    - reboot the system
+      poweroff  - poweroff the system
+      level     - switch to level
+      udef      - forces an undefined instruction exception
+      pabt      - forces a prefetch abort exception
+      dabt      - forces a data abort exception
+      assert    - forces an assert
+    logger      - logger settings
+      level     - get/set levels. Usage: logger level [<component>] [<new_level>]
+    out         - outputs console
+      all       - print all outputs
+      set       - set output value (param: <output-id> [0|1])
+      get       - get output value (param: <output-id>)
+    pwm         - Set PWM
+      all       - print all channel numbers and names
+      set       - channel[0-9,0xFF=all] duty[0=off|10000=100%]
+      setPeriod - channel[0-9] period[microsec]s
+    stats       - lifecycle statistics command
+      cpu       - prints CPU statistics
+      stack     - prints stack statistics
+      all       - prints all statistics
+    ok
+    ```
+  </Tab>
+</Tabs>
+
+Indented entries are sub-commands of the unindented entry above them.
+
+## The `lc` lifecycle command
+
+`lc` is the most useful command during development. It lets you transition the system between run levels without rebooting, so you can bring individual subsystems up or down interactively.
+
+```bash
+# Stop DemoSystem (run level 9) by stepping back to level 7
+> lc level 7
+ok
+10133: RefApp: CONSOLE: INFO: Received console command "lc level 7"
+10134: RefApp: CONSOLE: INFO: console command Succeeded
+10135: RefApp: LIFECYCLE: INFO: Shutdown level 8
+10135: RefApp: LIFECYCLE: INFO: Shutdown demo
+10136: RefApp: LIFECYCLE: DEBUG: Shutdown demo done
+10136: RefApp: LIFECYCLE: DEBUG: Shutdown level 8 done
+```
+
+| Sub-command | Effect |
+|---|---|
+| `lc level <n>` | Transition to run level `n` |
+| `lc reboot` | Reboot the system |
+| `lc poweroff` | Power off the system |
+| `lc udef` | Force an undefined instruction exception |
+| `lc pabt` | Force a prefetch abort exception |
+| `lc dabt` | Force a data abort exception |
+| `lc assert` | Force an assertion failure |
+
+See [Lifecycle management](/concepts/lifecycle) for the full run-level table.
+
+## The `logger` command
+
+`logger level` reads or writes per-component log levels at runtime:
+
+```bash
+# Show current levels for all components
+> logger level
+
+# Raise all components to INFO (suppress DEBUG messages)
+> logger level INFO
+
+# Lower only the DEMO component back to DEBUG
+> logger level DEMO DEBUG
+```
+
+See [Logging](/concepts/logging) for the complete level table and how to add your own component.
+
+## The `stats` command
+
+`stats cpu` prints a table of CPU and task usage gathered by the runtime monitor:
+
+```bash
+> stats cpu
+task              %       total   runs       avg       min       max
+---------------------------------------------------------------------
+idle        73.17 %     75869 ms   8381   9052 us    137 us 236821 us
+background   0.85 %       891 ms    167   5339 us     96 us  15522 us
+can          9.12 %      9464 ms   4746   1994 us     71 us  16620 us
+demo         1.15 %      1202 ms    331   3633 us     79 us  14758 us
+sysadmin     0.94 %       981 ms    300   3270 us     84 us  13446 us
+timer       11.99 %     12432 ms   5082   2446 us     53 us 175031 us
+ok
+```
+
+## Adding your own console command
+
+All console commands use `GroupCommand` from `util/command`. Search the codebase for `GroupCommand` to find many working examples. The canonical minimal example from the BSW test suite shows the complete pattern:
+
+<Steps>
+  <Step title="Create the command header">
+    Create `executables/referenceApp/consoleCommands/include/demo/DemoCommand.h`:
+
+    ```cpp
+    #pragma once
+
+    #include "util/command/GroupCommand.h"
+
+    namespace demo
+    {
+
+    class DemoCommand : public util::command::GroupCommand
+    {
+    public:
+        DemoCommand() = default;
+
+    protected:
+        DECLARE_COMMAND_GROUP_GET_INFO
+        void executeCommand(
+            util::command::CommandContext& context,
+            uint8_t idx) override;
+    };
+
+    } // namespace demo
+    ```
+  </Step>
+  <Step title="Implement the command">
+    Create `executables/referenceApp/consoleCommands/src/demo/DemoCommand.cpp`:
+
+    ```cpp
+    #include "demo/DemoCommand.h"
+
+    #include <cstdio>
+
+    namespace demo
+    {
+
+    DEFINE_COMMAND_GROUP_GET_INFO_BEGIN(DemoCommand, "demo", "Demo Commands")
+    COMMAND_GROUP_COMMAND(1U, "hello", "Print hello")
+    DEFINE_COMMAND_GROUP_GET_INFO_END;
+
+    void DemoCommand::executeCommand(
+        util::command::CommandContext& /* context */,
+        uint8_t const idx)
+    {
+        switch (idx)
+        {
+            case 1:
+            {
+                printf("Hello World");
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    } // namespace demo
+    ```
+
+    `DEFINE_COMMAND_GROUP_GET_INFO_BEGIN` sets the command name (`demo`) and description (`Demo Commands`). Each `COMMAND_GROUP_COMMAND` entry maps a numeric index to a sub-command name and help string. `executeCommand` receives the index when the sub-command is matched.
+  </Step>
+  <Step title="Register the command with a system">
+    Look at how `StatisticsCommand` is registered in `RuntimeSystem`. Add your `DemoCommand` member and wire it up in `RuntimeSystem::init()` in the same way. Add the new source file to `executables/referenceApp/consoleCommands/CMakeLists.txt`.
+  </Step>
+  <Step title="Verify in the console">
+    After rebuilding and running, the new command appears in `help`:
+
+    ```bash
+    > help
+
+    demo       - Demo Commands
+      hello    - Print hello
+    help       - Show all commands or specific help for a command given as parameter.
+    lc         - lifecycle command
+    ...
+    ok
+
+    > demo hello
+
+    Hello World ok
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+Commands registered via `AsyncCommandWrapper` execute in a specific async context (typically `TASK_IDLE`). Do not call functions that are not safe to invoke from that context. If your command needs to operate on data owned by another task, post the work to that task's context with `async::execute()`.
+</Warning>
+
+<Tip>
+Use the console to add instrumentation while developing a new feature — a one-line `printf` inside `executeCommand` is often faster to iterate on than rebuilding with additional log statements.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="Lifecycle management" icon="layers-2" href="/concepts/lifecycle">
+    The `lc` command drives lifecycle transitions — see the full run level table.
+  </Card>
+  <Card title="Logging" icon="file-text" href="/concepts/logging">
+    Use the `logger` command to tune per-component log levels at runtime.
+  </Card>
+</CardGroup>

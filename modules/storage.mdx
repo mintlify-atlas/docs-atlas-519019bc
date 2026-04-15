@@ -1,0 +1,324 @@
+---
+title: "storage module — persistent data storage API reference"
+description: "OpenBSW storage module API: IStorage, StorageJob, MappingStorage, QueuingStorage, EepStorage, FeeStorage, and EepBlockConfig configuration."
+---
+
+The `storage` module provides a uniform, asynchronous interface for reading and writing named data blocks to non-volatile memory backends such as EEPROM (EEP) or Flash EEPROM Emulation (FEE). Application code submits `StorageJob` requests to an `IStorage` implementation and receives the result via a callback, never blocking the calling task.
+
+## `IStorage` — `storage/IStorage.h`
+
+The single-method interface that all storage backends implement:
+
+```cpp
+namespace storage
+{
+class IStorage
+{
+public:
+    virtual void process(StorageJob& job) = 0;
+
+protected:
+    ~IStorage() = default;
+};
+} // namespace storage
+```
+
+Calling `process(job)` submits the job. The implementation may complete the job synchronously (calling `job.sendResult()` before returning) or asynchronously (calling `job.sendResult()` from an ISR or a different task later). The caller must not reuse the `StorageJob` object until the callback fires.
+
+## `StorageJob` — `storage/StorageJob.h`
+
+A `StorageJob` describes a single read or write operation and carries the result back to the caller:
+
+```cpp
+namespace storage
+{
+class StorageJob : public ::etl::bidirectional_link<0>
+{
+public:
+    struct Result
+    {
+        struct Init    {};   // initial state — no result yet
+        struct Error   {};   // operation failed
+        struct DataLoss{};   // data could not be written/read without loss
+        struct Success {};   // operation succeeded
+    };
+
+    using ResultType = ::etl::variant<
+        Result::Init, Result::Error, Result::DataLoss, Result::Success>;
+
+    using JobDoneCallback = ::etl::delegate<void(StorageJob&)>;
+
+    explicit StorageJob();
+
+    // Initialise before use — sets id and registers callback
+    void init(uint32_t id, JobDoneCallback callback);
+
+    // Configure as a write job
+    void initWrite(Type::Write::BufferType& buffer);
+    void initWrite(Type::Write::BufferType& buffer, size_t offset);
+
+    // Configure as a read job
+    void initRead(Type::Read::BufferType& buffer);
+    void initRead(Type::Read::BufferType& buffer, size_t offset);
+
+    // Inspect result
+    ResultType getResult() const;
+
+    template<typename T>
+    bool hasResult() const;   // e.g. hasResult<Result::Success>()
+
+    // Inspect job type
+    template<typename T>
+    bool is() const;          // e.g. is<Type::Write>()
+
+    uint32_t getId() const;
+
+    // Access read/write sub-objects
+    Type::Read&  getRead();
+    Type::Write& getWrite();
+
+    // Called by IStorage implementations to complete the job
+    void sendResult(ResultType result);
+};
+} // namespace storage
+```
+
+### `StorageJob::Type` — operation payload
+
+```cpp
+struct Type
+{
+    struct None {};     // uninitialized
+
+    class Write
+    {
+    public:
+        using BufferType = ::util::buffer::LinkedBuffer<uint8_t const>;
+        explicit Write(BufferType& buffer, size_t offset);
+        BufferType& getBuffer() const;
+        size_t      getOffset() const;
+    };
+
+    class Read
+    {
+    public:
+        using BufferType = ::util::buffer::LinkedBuffer<uint8_t>;
+        explicit Read(BufferType& buffer, size_t offset);
+        BufferType& getBuffer() const;
+        size_t      getOffset() const;
+        size_t      getReadSize() const;
+        void        setReadSize(size_t readSize);
+    };
+};
+```
+
+`LinkedBuffer` is a scatter-gather buffer from `util/buffer/LinkedBuffer.h`. For simple single-segment writes, create an `etl::span`-backed `LinkedBuffer` over a plain array.
+
+### Using a `StorageJob`
+
+```cpp
+#include <storage/IStorage.h>
+#include <storage/StorageJob.h>
+#include <util/buffer/LinkedBuffer.h>
+
+static uint8_t rawData[32];
+static storage::StorageJob job;
+
+// Write example
+void writeCalibration(storage::IStorage& backend)
+{
+    static ::util::buffer::LinkedBuffer<uint8_t const> writeBuf;
+    writeBuf.init(rawData, sizeof(rawData));
+
+    job.init(/*id=*/42U, [](storage::StorageJob& j) {
+        if (j.hasResult<storage::StorageJob::Result::Success>())
+        {
+            // write completed successfully
+        }
+    });
+    job.initWrite(writeBuf);
+    backend.process(job);
+}
+
+// Read example
+void readCalibration(storage::IStorage& backend)
+{
+    static ::util::buffer::LinkedBuffer<uint8_t> readBuf;
+    readBuf.init(rawData, sizeof(rawData));
+
+    job.init(/*id=*/42U, [](storage::StorageJob& j) {
+        size_t bytesRead = j.getRead().getReadSize();
+        (void)bytesRead; // use read data
+    });
+    job.initRead(readBuf);
+    backend.process(job);
+}
+```
+
+## `EepStorage` — `storage/EepStorage.h`
+
+A synchronous backend that reads and writes through an `IEepromDriver`. Every block in the configuration is identified by a numeric block ID, an address, a data size, and an optional CRC.
+
+```cpp
+namespace storage
+{
+struct EepBlockConfig
+{
+    uint32_t const address;       // EEPROM address for this block
+    uint16_t const dataSize;      // size of user data in bytes
+    bool     const errorDetection;// append CRC for integrity checking
+};
+
+class EepStorage : public IStorage
+{
+public:
+    void process(StorageJob& job) final; // synchronous completion
+};
+
+namespace declare
+{
+// CONFIG_SIZE: entries in config array
+// MAX_DATA_SIZE: largest dataSize across all entries
+template<size_t CONFIG_SIZE, size_t MAX_DATA_SIZE>
+class EepStorage : public ::storage::EepStorage
+{
+public:
+    static constexpr size_t CRC_SIZE     = 2U;
+    static constexpr size_t SIZETAG_SIZE = 2U;
+
+    explicit EepStorage(
+        EepBlockConfig const (&config)[CONFIG_SIZE],
+        ::eeprom::IEepromDriver& eeprom);
+};
+} // namespace declare
+} // namespace storage
+```
+
+`EepStorage::process()` is synchronous: `job.sendResult()` is called before `process()` returns. The internal scratch buffer is sized to `CRC_SIZE + SIZETAG_SIZE + MAX_DATA_SIZE` and is owned by the `declare::EepStorage` object.
+
+### Configuration example
+
+```cpp
+static constexpr storage::EepBlockConfig eepConfig[] = {
+    { .address = 0x0000U, .dataSize = 16U, .errorDetection = true  }, // block 0
+    { .address = 0x0020U, .dataSize = 32U, .errorDetection = false }, // block 1
+};
+
+static storage::declare::EepStorage<2, 32> eepStorage(eepConfig, myEepromDriver);
+```
+
+## `FeeStorage` — `storage/FeeStorage.h`
+
+A stub/placeholder backend for Flash EEPROM Emulation. The current implementation always returns `Result::Success` for writes and returns a single dummy byte for reads. Replace or extend this class with a real FEE driver integration.
+
+```cpp
+namespace storage
+{
+class FeeStorage : public IStorage
+{
+public:
+    explicit FeeStorage() {}
+    void process(StorageJob& job) final; // stub: synchronous, always succeeds
+};
+} // namespace storage
+```
+
+## `QueuingStorage` — `storage/QueuingStorage.h`
+
+A thread-safe adapter that serializes concurrent `StorageJob` requests for a backend that can only handle one job at a time. Jobs are queued in an intrusive list and dispatched from an async context:
+
+```cpp
+namespace storage
+{
+class QueuingStorage : public IStorage
+{
+public:
+    explicit QueuingStorage(IStorage& storage, ::async::ContextType context);
+
+    void process(StorageJob& job) final; // enqueues; returns immediately
+};
+} // namespace storage
+```
+
+| Parameter | Description |
+|---|---|
+| `storage` | The wrapped backend (e.g. `EepStorage`). |
+| `context` | Async context in which job dispatch runs. Jobs are dequeued and forwarded here. |
+
+`QueuingStorage::process()` is safe to call from any context. The wrapped `storage.process()` is always called from the specified async context, ensuring no concurrent access.
+
+## `MappingStorage` — `storage/MappingStorage.h`
+
+Routes incoming jobs to multiple downstream backends based on block ID, and can fan out one logical block to multiple physical backends simultaneously:
+
+```cpp
+namespace storage
+{
+struct MappingConfig
+{
+    uint32_t const blockId;          // incoming block ID to match
+    uint32_t const outgoingBlockId;  // block ID forwarded to the downstream storage
+    uint8_t  const outgoingIdx;      // index into the storages[] array
+};
+
+class MappingStorage : public IStorage
+{
+public:
+    void process(StorageJob& job) final;
+};
+
+namespace declare
+{
+// CONFIG_SIZE:   number of MappingConfig entries
+// NUM_STORAGES:  number of downstream IStorage backends
+// NUM_JOB_SLOTS: maximum parallel outgoing jobs
+template<size_t CONFIG_SIZE, size_t NUM_STORAGES, size_t NUM_JOB_SLOTS>
+class MappingStorage : public ::storage::MappingStorage
+{
+public:
+    template<typename... T>
+    explicit MappingStorage(
+        MappingConfig const (&config)[CONFIG_SIZE],
+        ::async::ContextType context,
+        T&&... storages);
+};
+} // namespace declare
+} // namespace storage
+```
+
+The order of the `storages` variadic arguments must match the `outgoingIdx` values in the config. The `context` parameter specifies the async context for internal dispatch.
+
+### Example: fan-out to two backends
+
+```cpp
+static constexpr storage::MappingConfig mappingConfig[] = {
+    // block 100 → backend 0 (EEP)
+    { .blockId = 100U, .outgoingBlockId = 0U, .outgoingIdx = 0U },
+    // block 200 → backend 1 (FEE)
+    { .blockId = 200U, .outgoingBlockId = 0U, .outgoingIdx = 1U },
+};
+
+static storage::declare::MappingStorage<2, 2, 2> mappingStorage(
+    mappingConfig,
+    myContext,
+    eepStorage,   // outgoingIdx 0
+    feeStorage);  // outgoingIdx 1
+```
+
+## Thread safety summary
+
+| Class | Concurrent `process()` calls | Notes |
+|---|---|---|
+| `EepStorage` | Not safe | Caller must serialize externally or use `QueuingStorage`. |
+| `FeeStorage` | Not safe (stub) | — |
+| `QueuingStorage` | Safe from any context | Serializes via intrusive list; dispatches from one async context. |
+| `MappingStorage` | Safe (uses async context internally) | The internal job list is protected by the async context. |
+
+## Result type summary
+
+| `ResultType` | Meaning |
+|---|---|
+| `Result::Init` | Job not yet completed. |
+| `Result::Success` | Read or write succeeded. |
+| `Result::Error` | Driver reported a hardware error. |
+| `Result::DataLoss` | Data could not be read without loss (e.g. CRC mismatch on read). |

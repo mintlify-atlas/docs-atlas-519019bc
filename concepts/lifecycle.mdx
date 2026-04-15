@@ -1,0 +1,250 @@
+---
+title: "Eclipse OpenBSW: Managing the Application Lifecycle"
+description: "Learn how LifecycleManager and LifecycleComponent organise component bring-up and shutdown across run levels in Eclipse OpenBSW applications."
+---
+
+Every automotive application must initialise hardware, networking, and application logic in a precise order — and tear them down in reverse. Eclipse OpenBSW's `lifecycle` module addresses this with two central abstractions: `LifecycleComponent`, which represents a single functional area, and `LifecycleManager`, which drives all registered components through their transitions in a deterministic, run-level–ordered sequence.
+
+## Why lifecycle management?
+
+Without a structured approach, startup dependencies become implicit and fragile. The `lifecycle` module makes those dependencies explicit: each component is assigned a **run level**, and the manager guarantees that lower run levels are fully up before higher ones start, and fully shut down after higher ones stop. All transitions are asynchronous — a component can start an async operation inside `init()` and call `transitionDone()` only when that operation completes, so the manager never blocks a task waiting for slow hardware.
+
+## LifecycleComponent abstract class
+
+`LifecycleComponent` is defined in `libs/bsw/lifecycle/include/lifecycle/LifecycleComponent.h`. Every functional area in a BSW application inherits from it and implements three pure-virtual state transition methods:
+
+```cpp
+class LifecycleComponent : public ILifecycleComponent
+{
+protected:
+    virtual void init()     = 0;  // called once, first time the run level is reached
+    virtual void run()      = 0;  // called every time the run level is reached
+    virtual void shutdown() = 0;  // called when the run level is left
+};
+```
+
+Each method **must** eventually call `transitionDone()` to signal completion. This explicit callback is what allows asynchronous initialisation: a component can schedule work on an RTOS task inside `init()`, return immediately, and only call `transitionDone()` once that work finishes.
+
+<Note>
+`init()` is called at most once per component — the first time its run level is reached. `run()` and `shutdown()` can be called multiple times if the system performs sleep/wakeup cycles by transitioning between levels.
+</Note>
+
+## AsyncLifecycleComponent vs SingleContextLifecycleComponent
+
+Two concrete base classes handle the most common async-context patterns:
+
+| Class | Context behaviour | Defined in |
+|---|---|---|
+| `AsyncLifecycleComponent` | Each transition type (`init`, `run`, `shutdown`) can run in a different async context, configured via `setTransitionContext()`. | `AsyncLifecycleComponent.h` |
+| `SingleContextLifecycleComponent` | All three transitions run in a single context supplied at construction. | `SingleContextLifecycleComponent.h` |
+
+`AsyncLifecycleComponent` is used when init and shutdown should run in a management context while `run` uses a specialised task. `SingleContextLifecycleComponent` is the simpler choice when all transitions belong to the same task.
+
+```cpp
+// SingleContextLifecycleComponent: all transitions in one context
+explicit SingleContextLifecycleComponent(::async::ContextType const context)
+    : _context(context)
+{}
+
+// AsyncLifecycleComponent: configure per-transition contexts
+void setTransitionContext(::async::ContextType context);                    // all at once
+void setTransitionContext(Transition::Type transition,
+                          ::async::ContextType context);                    // one at a time
+```
+
+## The "XyzSystem" naming convention
+
+The convention in BSW projects is to name each functional area `XyzSystem`. Every system class inherits from `LifecycleComponent` (directly or through one of the concrete bases) and implements `init()`, `run()`, and `shutdown()`. Examples from the reference application:
+
+| Class | Platform | Base class | Header |
+|---|---|---|---|
+| `BspSystem` | S32K148 | `SingleContextLifecycleComponent` | `platforms/s32k1xx/main/include/systems/BspSystem.h` |
+| `RuntimeSystem` | All | `AsyncLifecycleComponent` | `executables/referenceApp/application/include/systems/RuntimeSystem.h` |
+| `CanSystem` | POSIX | `AsyncLifecycleComponent` | `executables/referenceApp/platforms/posix/main/include/systems/CanSystem.h` |
+| `CanSystem` | S32K148 | `SingleContextLifecycleComponent` | `executables/referenceApp/platforms/s32k1xx/main/include/systems/CanSystem.h` |
+| `TransportSystem` | All | `AsyncLifecycleComponent` | `executables/referenceApp/application/include/systems/TransportSystem.h` |
+| `UdsSystem` | All | `AsyncLifecycleComponent` | `executables/referenceApp/application/include/systems/UdsSystem.h` |
+| `SysAdminSystem` | All | `AsyncLifecycleComponent` | `executables/referenceApp/application/include/systems/SysAdminSystem.h` |
+| `DemoSystem` | All | `AsyncLifecycleComponent` | `executables/referenceApp/application/include/systems/DemoSystem.h` |
+
+`DemoSystem`'s header at `executables/referenceApp/application/include/systems/DemoSystem.h` is the simplest complete example to read first:
+
+```cpp
+class DemoSystem
+: public ::lifecycle::AsyncLifecycleComponent
+, private ::async::IRunnable
+{
+public:
+    explicit DemoSystem(
+        ::async::ContextType context,
+        ::lifecycle::ILifecycleManager& lifecycleManager);
+
+    void init() override;
+    void run() override;
+    void shutdown() override;
+
+private:
+    void execute() override;   // async::IRunnable — drives the cyclic task
+
+    ::async::ContextType const _context;
+    ::async::TimeoutType       _timeout;
+};
+```
+
+## LifecycleManager
+
+`LifecycleManager` is declared using a compile-time template that fixes the maximum number of components, run levels, and components per run level — avoiding dynamic allocation:
+
+```cpp
+// From executables/referenceApp/application/src/app/app.cpp
+
+constexpr size_t MaxNumComponents         = 16;
+constexpr size_t MaxNumLevels             = 9;
+constexpr size_t MaxNumComponentsPerLevel = MaxNumComponents;
+
+using LifecycleManager = ::lifecycle::declare::
+    LifecycleManager<MaxNumComponents, MaxNumLevels, MaxNumComponentsPerLevel>;
+
+LifecycleManager lifecycleManager{
+    TASK_SYSADMIN,
+    ::lifecycle::LifecycleManager::GetTimestampType::create<&getSystemTimeUs32Bit>()};
+```
+
+Components are registered with `addComponent()`:
+
+```cpp
+lifecycleManager.addComponent(
+    "demo",
+    demoSystem.create(TASK_DEMO, lifecycleManager),
+    9U);   // run level 9
+```
+
+The manager is then told to transition to the maximum level, starting the full bring-up sequence:
+
+```cpp
+lifecycleManager.transitionToLevel(MaxNumLevels);
+```
+
+## Run level table (POSIX platform)
+
+The function `::app::run()` in `executables/referenceApp/application/src/app/app.cpp` registers components at each level. Platform-specific additions are delegated to `platformLifecycleAdd()`, which has a different implementation per platform:
+
+| Run level | Component | Async context | Where added |
+|---|---|---|---|
+| 1 | RuntimeSystem, SafetySystem | `TASK_BACKGROUND`, `TASK_SAFETY` | `app.cpp` |
+| 2 | CanSystem (POSIX) | `TASK_CAN` | `posix/main/src/main.cpp` |
+| 3 | *(platform-specific)* | — | `platformLifecycleAdd()` |
+| 4 | TransportSystem | `TASK_UDS` | `app.cpp` |
+| 5 | DoCanSystem, EthernetSystem | `TASK_CAN`, `TASK_ETHERNET` | `app.cpp` |
+| 6 | DoIpServerSystem | `TASK_ETHERNET` | `app.cpp` |
+| 7 | UdsSystem | `TASK_UDS` | `app.cpp` |
+| 8 | SysAdminSystem | `TASK_SYSADMIN` | `app.cpp` |
+| 9 | DemoSystem | `TASK_DEMO` | `app.cpp` |
+
+## How to implement your own LifecycleComponent
+
+The minimal pattern from `libs/bsw/lifecycle/examples/src/examples.cpp`:
+
+<Steps>
+  <Step title="Inherit from the appropriate base">
+    Choose `SingleContextLifecycleComponent` when all transitions run in one task, or `AsyncLifecycleComponent` when you need per-transition contexts.
+
+    ```cpp
+    #include <lifecycle/SingleContextLifecycleComponent.h>
+    #include <async/Types.h>
+
+    class ComponentA : public ::lifecycle::SingleContextLifecycleComponent
+    {
+    public:
+        explicit ComponentA(::async::ContextType const context)
+        : ::lifecycle::SingleContextLifecycleComponent(context)
+        {}
+
+        void init() override
+        {
+            // One-time hardware or memory initialisation.
+            transitionDone();
+        }
+
+        void run() override
+        {
+            // Start cyclic work, enable interrupts, etc.
+            transitionDone();
+        }
+
+        void shutdown() override
+        {
+            // Stop cyclic work, disable interrupts, etc.
+            transitionDone();
+        }
+    };
+    ```
+  </Step>
+  <Step title="Declare and instantiate the LifecycleManager">
+    Size the manager template parameters to fit the number of components and levels in your application.
+
+    ```cpp
+    ::lifecycle::declare::LifecycleManager<3, 2, 2> lifecycleManager(
+        managerContext,
+        ::lifecycle::LifecycleManager::GetTimestampType::create<&getSystemTimeUs32Bit>());
+    ```
+  </Step>
+  <Step title="Register components at their run levels">
+    ```cpp
+    ComponentA componentA(ethernetContext);
+    ComponentB componentB(diagnosisContext);
+    ComponentC componentC(ethernetContext);
+
+    lifecycleManager.addComponent("component A", componentA, 1);
+    lifecycleManager.addComponent("component B", componentB, 1);
+    lifecycleManager.addComponent("component C", componentC, 2);
+    ```
+  </Step>
+  <Step title="Start the manager">
+    ```cpp
+    lifecycleManager.transitionToLevel(2); // init() then run() for all components
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+Components at the same run level have their `init()` calls dispatched concurrently (each in its own async context), so there is no guaranteed ordering within a level. Cross-level dependencies must use different run levels.
+</Tip>
+
+## The `lc` console command
+
+The built-in `lc` command lets you control lifecycle levels interactively at runtime — useful during development and debugging.
+
+```bash
+> lc level 7
+ok
+10133: RefApp: CONSOLE: INFO: Received console command "lc level 7"
+10134: RefApp: CONSOLE: INFO: console command Succeeded
+10135: RefApp: LIFECYCLE: INFO: Shutdown level 8
+10135: RefApp: LIFECYCLE: INFO: Shutdown demo
+10136: RefApp: LIFECYCLE: DEBUG: Shutdown demo done
+10136: RefApp: LIFECYCLE: DEBUG: Shutdown level 8 done
+```
+
+The full `lc` subcommand set:
+
+| Subcommand | Effect |
+|---|---|
+| `lc level <n>` | Transition to run level `n`, starting or stopping systems as needed |
+| `lc reboot` | Reboot the system |
+| `lc poweroff` | Power off the system |
+| `lc udef` | Force an undefined instruction exception |
+| `lc pabt` | Force a prefetch abort exception |
+| `lc dabt` | Force a data abort exception |
+| `lc assert` | Force an assertion failure |
+
+See [Console commands](/concepts/console-commands) for more on the console and adding your own commands.
+
+<CardGroup cols={2}>
+  <Card title="Async contexts" icon="layers" href="/concepts/async">
+    Learn how async contexts map to FreeRTOS tasks and how to schedule runnables.
+  </Card>
+  <Card title="Console commands" icon="terminal" href="/concepts/console-commands">
+    Use the console to inspect and control the running system interactively.
+  </Card>
+</CardGroup>

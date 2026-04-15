@@ -1,0 +1,310 @@
+---
+title: "cpp2can module — CAN bus abstraction layer API reference"
+description: "OpenBSW cpp2can module API: ICanTransceiver, AbstractCANTransceiver, CANFrame, ICANFrameListener, filter types, and transceiver state machine."
+---
+
+The `cpp2can` module is the hardware-independent CAN abstraction layer in OpenBSW. It defines the `ICanTransceiver` interface that all CAN drivers implement, the `CANFrame` message type, the `ICANFrameListener` reception callback interface, and a set of frame-filter types. Application code interacts exclusively with these abstractions, keeping CAN drivers swappable without changing upper layers.
+
+## `CANFrame` — `can/canframes/CANFrame.h`
+
+Represents a single CAN message. By default a `CANFrame` holds up to 8 bytes of payload. Define `CPP2CAN_USE_64_BYTE_FRAMES` to increase the maximum to 64 bytes (CAN FD).
+
+```cpp
+namespace can
+{
+class CANFrame
+{
+public:
+    static uint8_t  const MAX_FRAME_LENGTH      = 8U;    // 64 with CAN FD flag
+    static uint32_t const MAX_FRAME_ID          = 0x7FFU;
+    static uint32_t const MAX_FRAME_ID_EXTENDED = 0x1FFFFFFFU;
+
+    // Constructors
+    CANFrame();
+    explicit CANFrame(uint32_t id);
+    CANFrame(uint32_t id, uint8_t const payload[], uint8_t length);
+    CANFrame(uint32_t rawId, uint8_t const payload[], uint8_t length, bool isExtendedId);
+
+    // ID access
+    uint32_t getId() const;
+    void     setId(uint32_t id);
+
+    // Payload access
+    uint8_t*       getPayload();
+    uint8_t const* getPayload() const;
+    uint8_t&       operator[](uint8_t pos);
+    uint8_t const& operator[](uint8_t pos) const;
+
+    // Length
+    uint8_t getPayloadLength() const;
+    void    setPayloadLength(uint8_t length);
+    void    setPayload(uint8_t const payload[], uint8_t length); // copies data
+
+    static uint8_t getMaxPayloadLength();
+
+    // Timestamp (set by the driver)
+    uint32_t timestamp() const;
+    void     setTimestamp(uint32_t aTimestamp);
+};
+
+bool operator==(CANFrame const& frame1, CANFrame const& frame2);
+} // namespace can
+```
+
+### Method summary
+
+| Method | Description |
+|---|---|
+| `getId()` | Returns the CAN identifier. Use `CanId` helpers to distinguish standard (11-bit) from extended (29-bit) IDs. |
+| `getPayload()` | Pointer to the payload bytes. |
+| `getPayloadLength()` | Number of valid payload bytes (0–8 for classic CAN). |
+| `setPayload(buf, len)` | Copies `len` bytes from `buf` into the internal payload buffer and sets the length. |
+| `timestamp()` | Hardware timestamp in microseconds set by the driver on reception. |
+| `operator==` | Compares two frames by ID, length, and payload; timestamp is excluded. |
+
+### Extended vs standard IDs
+
+Use the `CanId` utilities in `can/canframes/CanId.h` to create and inspect IDs:
+
+```cpp
+#include <can/canframes/CANFrame.h>
+#include <can/canframes/CanId.h>
+
+// Standard 11-bit frame
+can::CANFrame frame(can::CanId::standardId(0x123));
+
+// Extended 29-bit frame
+uint8_t data[] = {0xDE, 0xAD, 0xBE, 0xEF};
+can::CANFrame extFrame(can::CanId::extendedId(0x18DA00F1), data, sizeof(data), /*isExtendedId=*/true);
+```
+
+## `ICanTransceiver` — `can/transceiver/ICanTransceiver.h`
+
+The interface every CAN driver must implement. It defines a five-state machine:
+
+```
+CLOSED ──init()──► INITIALIZED ──open()──► OPEN ──mute()──► MUTED
+                                              ▲               │
+                                              └───unmute()────┘
+OPEN/MUTED ──close()──► CLOSED
+```
+
+```cpp
+namespace can
+{
+class ICanTransceiver
+{
+public:
+    enum class ErrorCode : uint8_t
+    {
+        CAN_ERR_OK,
+        CAN_ERR_TX_FAIL,
+        CAN_ERR_TX_HW_QUEUE_FULL,
+        CAN_ERR_TX_OFFLINE,
+        CAN_ERR_ILLEGAL_STATE,
+        CAN_ERR_NO_MORE_LISTENERS_POSSIBLE,
+        CAN_ERR_UNSUPPORTED_BAUDRATE,
+        CAN_ERR_INIT_FAILED
+    };
+
+    enum class State : uint8_t
+    {
+        CLOSED,       // hardware not initialized
+        INITIALIZED,  // hardware ready, not yet on-bus
+        WAKING,       // waking up bus participants
+        OPEN,         // active: send and receive enabled
+        MUTED         // receive only, transmit disabled
+    };
+
+    virtual ErrorCode init()                                          = 0;
+    virtual void      shutdown()                                      = 0;
+    virtual ErrorCode open(CANFrame const& frame)                     = 0; // wake-up send
+    virtual ErrorCode open()                                          = 0;
+    virtual ErrorCode close()                                         = 0;
+    virtual ErrorCode mute()                                          = 0;
+    virtual ErrorCode unmute()                                        = 0;
+    virtual State     getState() const                                = 0;
+    virtual uint32_t  getBaudrate() const                             = 0;
+    virtual uint16_t  getHwQueueTimeout() const                       = 0;
+
+    // Transmit
+    virtual ErrorCode write(CANFrame const& frame)                    = 0;
+    virtual ErrorCode write(CANFrame const& frame,
+                            ICANFrameSentListener& listener)          = 0;
+
+    // Reception
+    virtual void addCANFrameListener   (ICANFrameListener& listener)  = 0;
+    virtual void addVIPCANFrameListener(ICANFrameListener& listener)  = 0;
+    virtual void removeCANFrameListener(ICANFrameListener& listener)  = 0;
+
+    // Sent notification
+    virtual void addCANFrameSentListener   (IFilteredCANFrameSentListener& listener) = 0;
+    virtual void removeCANFrameSentListener(IFilteredCANFrameSentListener& listener) = 0;
+
+    // State monitoring
+    virtual uint8_t getBusId() const                                  = 0;
+    virtual ICANTransceiverStateListener::CANTransceiverState
+                    getCANTransceiverState() const                    = 0;
+    virtual void setStateListener   (ICANTransceiverStateListener& l) = 0;
+    virtual void removeStateListener()                                = 0;
+};
+} // namespace can
+```
+
+### `write()` method
+
+```cpp
+ErrorCode write(CANFrame const& frame);
+ErrorCode write(CANFrame const& frame, ICANFrameSentListener& listener);
+```
+
+Both overloads are **non-blocking**. If the hardware TX queue is full, `CAN_ERR_TX_HW_QUEUE_FULL` is returned immediately and the caller must retry. The second overload notifies `listener.canFrameSent()` once the frame has been transmitted.
+
+## `AbstractCANTransceiver` — `can/transceiver/AbstractCANTransceiver.h`
+
+The hardware-independent base class that implements listener management and filter merging. Concrete CAN drivers extend this class rather than `ICanTransceiver` directly.
+
+```cpp
+namespace can
+{
+class AbstractCANTransceiver : public ICanTransceiver
+{
+public:
+    explicit AbstractCANTransceiver(uint8_t busId);
+
+    State   getState() const override;
+    uint8_t getBusId() const override;
+
+    void addCANFrameListener   (ICANFrameListener& listener) override;
+    void addVIPCANFrameListener(ICANFrameListener& listener) override;
+    void removeCANFrameListener(ICANFrameListener& listener) override;
+
+    void addCANFrameSentListener   (IFilteredCANFrameSentListener& listener) override;
+    void removeCANFrameSentListener(IFilteredCANFrameSentListener& listener) override;
+
+    void setStateListener (ICANTransceiverStateListener& listener) override;
+    void removeStateListener() override;
+
+    ICANTransceiverStateListener::CANTransceiverState
+         getCANTransceiverState() const override;
+
+protected:
+    void setState(State newState);
+    bool isInState(State state) const;
+
+    // Call from the driver's RX interrupt to deliver frames to listeners
+    void notifyListeners(CANFrame const& frame);
+    void notifySentListeners(CANFrame const& frame);
+
+    void notifyStateListenerWithPhyError();
+    void notifyStateListenerWithState(
+        ICANTransceiverStateListener::CANTransceiverState state);
+
+    BitFieldFilter _filter;
+};
+} // namespace can
+```
+
+`notifyListeners(frame)` walks the `_listeners` list and calls `frameReceived()` on each listener whose filter matches the frame's ID. The internal `_filter` is the OR-merged combination of all registered listener filters; hardware drivers can read `_filter` to configure hardware acceptance filtering.
+
+## `ICANFrameListener` — `can/framemgmt/ICANFrameListener.h`
+
+Implement this interface to receive incoming CAN frames from a transceiver:
+
+```cpp
+namespace can
+{
+class ICANFrameListener : public ::etl::bidirectional_link<0>
+{
+public:
+    virtual void frameReceived(CANFrame const& canFrame) = 0;
+    virtual IFilter& getFilter() = 0;
+};
+} // namespace can
+```
+
+| Method | Description |
+|---|---|
+| `frameReceived(frame)` | Called by `notifyListeners()` for every frame that passes the filter. Called in the transceiver's interrupt context or task context depending on the driver. |
+| `getFilter()` | Returns the filter that determines which CAN IDs this listener cares about. Must be configured before calling `addCANFrameListener()`. |
+
+### Registration
+
+```cpp
+myTransceiver.addCANFrameListener(myListener);    // appended to list
+myTransceiver.addVIPCANFrameListener(myListener); // prepended, notified first
+myTransceiver.removeCANFrameListener(myListener);
+```
+
+Configure the listener's filter **before** adding it. The transceiver merges all listener filters into its hardware filter on `addCANFrameListener()`. Removing a listener does not update the hardware filter.
+
+## Filter types
+
+Two filter implementations are provided:
+
+| Class | Location | Description |
+|---|---|---|
+| `IntervalFilter` | `can/filter/IntervalFilter.h` | Matches IDs in the range `[minId, maxId]`. |
+| `BitFieldFilter` | `can/filter/BitFieldFilter.h` | Bit-field filter for sparse ID sets; used internally by `AbstractCANTransceiver` to aggregate listener filters. |
+
+### Filtered listener base classes
+
+| Class | Location | Description |
+|---|---|---|
+| `AbstractIntervalFilteredCANFrameListener` | `can/framemgmt/AbstractIntervalFilteredCANFrameListener.h` | Convenience base that holds an `IntervalFilter` and implements `getFilter()`. |
+| `AbstractBitFieldFilteredCANFrameListener` | `can/framemgmt/AbstractBitFieldFilteredCANFrameListener.h` | Convenience base that holds a `BitFieldFilter`. |
+
+### Example: listening to a specific ID range
+
+```cpp
+#include <can/framemgmt/AbstractIntervalFilteredCANFrameListener.h>
+
+class MyCanListener : public can::AbstractIntervalFilteredCANFrameListener
+{
+public:
+    MyCanListener()
+    {
+        // Accept CAN IDs 0x200 through 0x2FF
+        getFilter().setInterval(0x200U, 0x2FFU);
+    }
+
+    void frameReceived(can::CANFrame const& frame) override
+    {
+        // process frame
+    }
+};
+
+static MyCanListener listener;
+
+void setupCan(can::ICanTransceiver& trx)
+{
+    trx.addCANFrameListener(listener);  // filter merged into hardware acceptance filter
+    trx.init();
+    trx.open();
+}
+```
+
+## Sending a CAN frame
+
+```cpp
+uint8_t payload[] = {0x01, 0x02, 0x03, 0x04};
+can::CANFrame frame(0x123, payload, sizeof(payload));
+
+can::ICanTransceiver::ErrorCode result = myTransceiver.write(frame);
+
+if (result == can::ICanTransceiver::ErrorCode::CAN_ERR_TX_HW_QUEUE_FULL)
+{
+    // retry later
+}
+```
+
+## Baudrate constants
+
+```cpp
+enum
+{
+    BAUDRATE_LOWSPEED  = 100000,   // 100 kBit/s
+    BAUDRATE_HIGHSPEED = 500000,   // 500 kBit/s
+    RX_QUEUE_SIZE      = 32        // default receive queue depth
+};
+```

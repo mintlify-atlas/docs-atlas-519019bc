@@ -1,0 +1,290 @@
+---
+title: "S32K148EVB: Cross-Compile and Flash Eclipse OpenBSW"
+description: "Cross-compile Eclipse OpenBSW for the NXP S32K148EVB using ARM GCC or Clang, then flash and debug over USB with P&E Micro GDB server or S32 Design Studio."
+---
+
+The NXP S32K148EVB is an automotive-grade evaluation board based on the S32K148 Cortex-M4F microcontroller. Eclipse OpenBSW ships a reference application that targets this board out of the box, demonstrating hardware CAN, ADC, PWM, GPIO, UDS diagnostics, Ethernet, and a UART serial console. This page covers setting up a cross-compilation toolchain, building with the available CMake presets, and flashing the resulting ELF to the board over USB using P&E Micro's GDB server or NXP's S32 Design Studio.
+
+<Warning>
+  Do not modify the linker script at `executables/referenceApp/platforms/s32k148evb/main/linkerscript/application.dld` unless you are certain of the changes. Flashing incorrect values to the Flash Configuration Field can permanently brick the board.
+</Warning>
+
+## Prerequisites
+
+Before building for S32K148 you must have a working POSIX build environment. Complete the [POSIX setup guide](/getting-started/posix-setup) first, then return here to add the ARM cross-compiler.
+
+You will also need:
+
+- A USB cable (micro-B) to connect the board to your computer via port **J24**.
+- (Optional) A 12 V external power supply (5.5 mm barrel connector) if you intend to use CAN or Ethernet — USB power alone does not reliably enable those interfaces.
+
+## Board setup
+
+Before connecting power, confirm all jumpers on the board are in their factory default positions. Connect the micro-B USB cable to port **J24** on the board. This single connection provides both the serial console (TTY device, e.g. `/dev/ttyACM0`) and the OpenSDA debug/flash interface.
+
+If you plan to test CAN using a CAN adapter connected from your PC to the board, plug it into connector **J11**.
+
+<Note>
+  P&E Micro's GDB server and OpenSDA USB drivers are only available for x86-based Linux, Windows, and macOS hosts. ARM-based hosts (e.g. Raspberry Pi, Apple Silicon Mac) require an external JTAG debugger such as a Lauterbach to flash and debug the board.
+</Note>
+
+## Install the ARM cross-compilation toolchain
+
+<Tabs>
+  <Tab title="GCC (recommended)">
+    Download the ARM GNU Toolchain from the [ARM developer downloads page](https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads). The steps below were tested with version 14.3.rel1 on an x86-64 Ubuntu host.
+
+    ```bash
+    wget https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi.tar.xz
+    tar xf arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi.tar.xz
+    ```
+
+    Export the compiler paths so CMake can find them:
+
+    ```bash
+    export CC=$(pwd)/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi/bin/arm-none-eabi-gcc
+    export CXX=$(pwd)/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi/bin/arm-none-eabi-g++
+    ```
+
+    Configure and build:
+
+    ```bash
+    cmake --preset s32k148-freertos-gcc
+    cmake --build --preset s32k148-freertos-gcc
+    ```
+
+    The ELF is written to:
+
+    ```text
+    build/s32k148-freertos-gcc/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+    ```
+  </Tab>
+  <Tab title="Clang / LLVM">
+    Download the LLVM Embedded Toolchain for Arm from the [ARM GitHub releases](https://github.com/ARM-software/LLVM-embedded-toolchain-for-Arm/releases). The steps below were tested with version 19.1.1 on x86-64.
+
+    ```bash
+    wget https://github.com/ARM-software/LLVM-embedded-toolchain-for-Arm/releases/download/release-19.1.1/LLVM-ET-Arm-19.1.1-Linux-x86_64.tar.xz
+    tar xJf LLVM-ET-Arm-19.1.1-Linux-x86_64.tar.xz
+    ```
+
+    Export the compiler paths:
+
+    ```bash
+    export CC=$(pwd)/LLVM-ET-Arm-19.1.1-Linux-x86_64/bin/clang
+    export CXX=$(pwd)/LLVM-ET-Arm-19.1.1-Linux-x86_64/bin/clang++
+    ```
+
+    Configure and build:
+
+    ```bash
+    cmake --preset s32k148-freertos-clang
+    cmake --build --preset s32k148-freertos-clang
+    ```
+
+    The ELF is written to:
+
+    ```text
+    build/s32k148-freertos-clang/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+    ```
+  </Tab>
+</Tabs>
+
+## Available S32K148 CMake presets
+
+| Preset name | Toolchain | RTOS | Notes |
+|---|---|---|---|
+| `s32k148-freertos-gcc` | ARM GCC | FreeRTOS | Default recommendation |
+| `s32k148-threadx-gcc` | ARM GCC | ThreadX | |
+| `s32k148-freertos-clang` | ARM Clang | FreeRTOS | |
+| `s32k148-threadx-clang` | ARM Clang | ThreadX | |
+| `s32k148-rust-gcc` | ARM GCC | FreeRTOS | Rust components enabled |
+| `tests-s32k1xx-debug` | Host GCC | — | S32K1xx unit tests, Debug |
+| `tests-s32k1xx-release` | Host GCC | — | S32K1xx unit tests, Release |
+
+All presets output RelWithDebInfo by default. Pass `--config Debug` or `--config Release` to `cmake --build` to select a different configuration.
+
+## Optional: Rust support
+
+To build with Rust components for S32K148, first complete the GCC toolchain setup above (including the `CC` and `CXX` exports), then install Rust and add the ARM bare-metal target:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain 1.90.0
+rustup target add thumbv7em-none-eabihf
+```
+
+Then build with the Rust preset:
+
+```bash
+cmake --preset s32k148-rust-gcc
+cmake --build --preset s32k148-rust-gcc
+```
+
+## Flash and debug with GDB server
+
+P&E Micro's GDB server communicates with the board via the OpenSDA USB interface. You can obtain it from NXP's S32 Design Studio installation or directly from [P&E Micro](https://www.pemicro.com/products/product_viewDetails.cfm?product_id=15320151).
+
+### Set up the GDB server
+
+<Steps>
+  <Step title="Install P&E Micro's OpenSDA USB driver">
+    If not already installed, install `libusb-dev` and run the P&E Micro driver setup:
+
+    ```bash
+    sudo apt-get install libusb-dev
+    cd pemicro-other-20181128/drivers/libusb_64_32/libusb_64_32/
+    sudo ./setup.sh
+    ```
+  </Step>
+
+  <Step title="Make the GDB server executable">
+    ```bash
+    chmod a+x lin/pegdbserver_console
+    ```
+  </Step>
+
+  <Step title="Start the GDB server">
+    With the board connected via USB:
+
+    ```bash
+    sudo ./pegdbserver_console -startserver -device=NXP_S32K1xx_S32K148F2M0M11
+    ```
+
+    On a successful connection you will see output including:
+
+    ```text
+    Device is NXP_S32K1xx_S32K148F2M0M11.
+    Mode is In-Circuit Debug.
+    Server 1 running on 127.0.0.1:7224
+    All Servers Running
+    ```
+  </Step>
+</Steps>
+
+### Flash the board from the command line
+
+With the GDB server running, flash the ELF in a single command using the provided GDB script:
+
+```bash
+arm-none-eabi-gdb -batch \
+  -x test/pyTest/flash.gdb \
+  build/s32k148-freertos-gcc/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+```
+
+### Start an interactive debug session
+
+```bash
+arm-none-eabi-gdb \
+  -x tools/gdb/pegdbserver.gdb \
+  build/s32k148-freertos-gcc/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+```
+
+<Tip>
+  `arm-none-eabi-gdb` depends on `libncurses.so.5`. If you see a missing library error, install it with `sudo apt install libncurses5`.
+</Tip>
+
+### Reset the board from the command line
+
+```bash
+arm-none-eabi-gdb -batch \
+  -x test/pyTest/reset.gdb \
+  build/s32k148-freertos-gcc/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+```
+
+## Flash and debug with S32 Design Studio
+
+NXP's [S32 Design Studio for S32 Platform](https://www.nxp.com/design/design-center/software/automotive-software-and-tools/s32-design-studio-ide/s32-design-studio-for-s32-platform:S32DS-S32PLATFORM) provides a full IDE for flashing and debugging. A free account at nxp.com is required to download it and receive an activation code.
+
+<Steps>
+  <Step title="Install 32-bit compatibility libraries">
+    ```bash
+    sudo dpkg --add-architecture i386
+    sudo apt update
+    sudo apt install lib32z1 libncurses5:i386 libncursesw5:i386 \
+      libstdc++6:i386 libbz2-1.0:i386 libc6:i386 libx11-6:i386 \
+      libxpm4:i386 libusb-0.1-4 libmpfr6:i386 tcl
+    ```
+  </Step>
+
+  <Step title="Run the S32 Design Studio installer">
+    ```bash
+    chmod +x S32DS.3.5_b220726_linux.x86_64.bin
+    ./S32DS.3.5_b220726_linux.x86_64.bin
+    ```
+
+    Follow the on-screen prompts. When asked for an activation code, enter the code sent to your registered email and choose **Activate Online**.
+  </Step>
+
+  <Step title="Create a debug configuration pointing to your ELF">
+    In S32 Design Studio, go to **File → New → S32DS Application Project**, select **S32K1xx → S32K148**, and name the project (e.g. `referenceApp`).
+
+    Open **Run → Debug Configurations → GDB PEMicro Interface Debugging → referenceApp_Debug_FLASH_PNE**. In the **Main** tab, set **C/C++ Application** to the absolute path of your built ELF:
+
+    ```text
+    /absolute/path/to/openbsw/build/s32k148-freertos-gcc/executables/referenceApp/application/RelWithDebInfo/app.referenceApp.elf
+    ```
+
+    In the **Debugger** tab, set **Interface** to `OpenSDA Embedded Debug - USB Port` and confirm the board appears in the **Port** field.
+  </Step>
+
+  <Step title="Flash and debug">
+    Press **Debug**. S32 Design Studio flashes the ELF to the board and halts at `main()`. Press **Resume** to run the software.
+  </Step>
+</Steps>
+
+## Monitor the serial console
+
+The application writes lifecycle logs and accepts console commands over UART, which appears as a TTY device (e.g. `/dev/ttyACM0`) over the same USB cable used for flashing.
+
+Install `minicom`:
+
+```bash
+sudo apt install minicom
+```
+
+Connect at 115200 baud, 8N1, no flow control:
+
+```bash
+sudo minicom -D /dev/ttyACM0 -b 115200
+```
+
+Once the board is running, you should see log output. Type `help` to list available commands:
+
+```text
+help
+
+adc         - Adc Console
+can         - Can system.
+help        - Show all commands or specific help for a command given as parameter.
+lc          - lifecycle command
+logger      - logger settings
+pwm         - Set PWM
+stats       - lifecycle statistics command
+ok
+```
+
+## Board pin reference
+
+| Pin | Function | Notes |
+|---|---|---|
+| PA0 | GPIO input | `EVAL_DI_1` |
+| PA1 | GPIO output | `EVAL_DO_1` |
+| PA2 | Analog input | `EVAL_AI_1` |
+| PC6 | UART1 RX | Serial debugger receiver |
+| PC7 | UART1 TX | |
+| PC28 | ADC input | `EVAL_POTI_ADC` |
+| PE4 | CAN RX | |
+| PE5 | CAN TX | |
+| PE21 | GPIO output | Red LED |
+| PE23 | PWM output | Green LED |
+| PE22 | PWM output | Blue LED |
+
+## Next steps
+
+<Columns cols={2}>
+  <Card title="POSIX setup" icon="terminal" href="/getting-started/posix-setup">
+    Build and test on Ubuntu or WSL without hardware, including SocketCAN virtual CAN.
+  </Card>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Read about the full Eclipse OpenBSW architecture and feature set.
+  </Card>
+</Columns>
